@@ -1,0 +1,23 @@
+# Build outputs
+build/
+cmake-build-*/
+
+# OS & editor junk
+.DS_Store
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Benchmark temporary archives, datasets & results
+mgrid-src.zip
+bench_data/
+bench_results/
+bench_results_kaggle/
+bench_results_kaggle_1m/
+*.mmap
+*.hdf5
+*.fvecs
+*.ivecs
+*.bin
+*.ibin

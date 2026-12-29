@@ -5,19 +5,27 @@
 #include <string>
 #include <vector>
 
-using namespace std;
-
 class Pivot {
 private:
-    string id;
+    std::string id;
     MetricObject metricObject;
-    vector<double> ringIndexes;
-    double ringDistance; // todo- we can have non-uniform rings in the grid in future
+    std::vector<double> ringIndexes;
+    double ringDistance = 0.0;
 
 public:
-    Pivot(string id, MetricObject metricObject, const vector<double>& ringIndexes);
-    vector<double> getRingIndexes();
-    double getRingDistance() const;
+    Pivot() = default;
+    Pivot(std::string id,
+          MetricObject metricObject,
+          const std::vector<double>& ringIndexes,
+          double ringDistance = 0.0);
+
+    const std::string& getId() const noexcept;
+    const MetricObject& getMetricObject() const noexcept;
+    const std::vector<double>& getRingIndexes() const noexcept;
+    double getRingDistance() const noexcept;
+
+    void setRingIndexes(const std::vector<double>& updatedRings);
+    void setRingDistance(double updatedRingDistance) noexcept;
 };
 
-#endif //MGRID_PIVOT_H
+#endif // MGRID_PIVOT_H

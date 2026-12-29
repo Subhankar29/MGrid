@@ -3,20 +3,35 @@
 
 #include "../../MetricStructs/MetricObject.h"
 #include "Pivot.h"
-#include <iostream>
+#include <cstdint>
+#include <optional>
 #include <vector>
 
-using namespace std;
+struct PivotSelectionResult {
+    std::vector<std::vector<double>> pivots;
+    std::vector<int> indices;
+};
 
 class PivotIncrementalSelection {
 public:
-    static vector<vector<double>> selectPivots(
-            const vector<vector<double>> &metrics,
-            int numberOfPivots,
-            int numberOfRings,
-            int sampleSize);
+    static PivotSelectionResult selectPivotIndices(
+        const std::vector<std::vector<double>>& metrics,
+        int numberOfPivots,
+        int numberOfRings,
+        int sampleSize,
+        const MetricDistanceFn& distFn = nullptr,
+        std::optional<std::uint64_t> seed = std::nullopt);
 
-    static double vectorDistance(vector<double> v1, vector<double> v2);
+    static std::vector<std::vector<double>> selectPivots(
+        const std::vector<std::vector<double>>& metrics,
+        int numberOfPivots,
+        int numberOfRings,
+        int sampleSize,
+        const MetricDistanceFn& distFn = nullptr,
+        std::optional<std::uint64_t> seed = std::nullopt);
+
+    static double vectorDistance(const std::vector<double>& v1,
+                                 const std::vector<double>& v2);
 };
 
-#endif //MGRID_PIVOTINCREMENTALSELECTION_H
+#endif // MGRID_PIVOTINCREMENTALSELECTION_H
