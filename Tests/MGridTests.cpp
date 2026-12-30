@@ -1153,22 +1153,39 @@ void testPcaEarlyExitAndBallPruningExactness() {
         verifyCompactEngine("PCA-Only-RAM", std::move(g));
     }
 
-    // 2. PCA Split-Head Early Exit + Exact Ball/Annulus Pruning (RAM)
+    // 2. PCA Split-Head Early Exit + Exact Dual 32D/128D Ball/Annulus Pruning (RAM)
     {
         MGrid g = MGrid::buildFromFlatFloat(
             flatBase.data(), N, D, 6, 12, 24, MetricType::L2, true, "", 20, 42,
             /*enablePcaEarlyExit=*/true, /*enableBallPruning=*/true, /*pcaHeadDim=*/32);
         MG_CHECK(g.hasPcaEarlyExit() && g.usesBallPruning() && g.getPcaHeadDim() == 32u);
+        const auto& headDists = g.getFlatHeadCenterDistancesFloat();
+        MG_CHECK_MSG(headDists.size() == N, "PCA+Ball-RAM: flatHeadCenterDistFloat_ size == N");
+        for (const auto& cl : g.getClustersRef()) {
+            if (cl.flatCount == 0) {
+                continue;
+            }
+            MG_CHECK_MSG(cl.minHeadCenterDist >= 0.0 &&
+                             cl.minHeadCenterDist <= cl.headCoveringRadius + 1e-6 &&
+                             cl.headCoveringRadius <= cl.coveringRadius + 1e-3,
+                         "PCA+Ball-RAM: subspace covering radius <= full covering radius");
+            for (std::size_t pos = 1; pos < cl.flatCount; ++pos) {
+                MG_CHECK_MSG(headDists[cl.flatOffset + pos - 1] <= headDists[cl.flatOffset + pos],
+                             "PCA+Ball-RAM: flatHeadCenterDistFloat_ non-decreasing within cluster");
+            }
+        }
         verifyCompactEngine("PCA+Ball-RAM", std::move(g));
     }
 
-    // 3. PCA Split-Head Early Exit + Exact Ball/Annulus Pruning (POSIX mmap tail)
+    // 3. PCA Split-Head Early Exit + Exact Dual 32D/128D Ball/Annulus Pruning (POSIX mmap tail)
     {
         const std::string mmapPath = "/tmp/mgrid_test_pca_ball_tail.mmap";
         MGrid g = MGrid::buildFromFlatFloat(
             flatBase.data(), N, D, 6, 12, 24, MetricType::L2, true, mmapPath, 20, 42,
             /*enablePcaEarlyExit=*/true, /*enableBallPruning=*/true, /*pcaHeadDim=*/32);
         MG_CHECK(g.hasPcaEarlyExit() && g.usesBallPruning() && g.isMMapBacked());
+        MG_CHECK_MSG(g.getFlatHeadCenterDistancesFloat().size() == N,
+                     "PCA+Ball-MMap: flatHeadCenterDistFloat_ size == N");
         verifyCompactEngine("PCA+Ball-MMap", std::move(g));
         std::remove(mmapPath.c_str());
     }

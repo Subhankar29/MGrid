@@ -33,6 +33,10 @@ public:
     double minCenterDist = 0.0;
     double coveringRadius = -1.0;
 
+    // Exact PCA-head subspace annulus bounds [minHeadCenterDist, headCoveringRadius]
+    double minHeadCenterDist = 0.0;
+    double headCoveringRadius = -1.0;
+
     bool isPseudoGridClustered = false;
     bool isPruned = false;
 

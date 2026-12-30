@@ -76,6 +76,7 @@ struct FastQueryContext {
 
     bool usePcaEarlyExit = false;
     bool useBallPruning = false;
+    bool useHeadSubspaceBall = false;
     bool useFastFloatL2 = false;
     bool useFastFloatL1 = false;
     bool useFastDoubleL2 = false;
@@ -86,6 +87,7 @@ struct FastQueryContext {
     const float* flatHeadPtr = nullptr;
     const float* flatTailPtr = nullptr;
     const float* flatCenterDistPtr = nullptr;
+    const float* flatHeadCenterDistPtr = nullptr;
     const double* flatDoublePtr = nullptr;
     const float* flatPivFloatPtr = nullptr;
     const double* flatPivDoublePtr = nullptr;
@@ -95,6 +97,7 @@ struct FastQueryContext {
     std::vector<float> queryFloat;
     std::vector<float> qPivFloat;
     std::vector<double> clusterCenterDist;
+    std::vector<double> clusterHeadCenterDist;
     std::size_t ballCentroidEvals = 0;
     double epsScale = 0.0;
     double maxQPiv = 1.0;
@@ -181,13 +184,42 @@ struct FastQueryContext {
                 flatCenterDistPtr = centerVec.data();
             }
             clusterCenterDist.assign(clusters.size(), std::numeric_limits<double>::infinity());
-            const double* qCenterPtr = usePcaEarlyExit ? qRotDouble.data() : q.data();
-            for (std::size_t c = 0; c < clusters.size(); ++c) {
-                const auto& cl = clusters[c];
-                if (cl.flatCount > 0 && cl.meanFloat.size() == dim) {
-                    clusterCenterDist[c] =
-                        computeL2DistanceDoubleFloatRaw(qCenterPtr, cl.meanFloat.data(), dim);
-                    ++ballCentroidEvals;
+            if (usePcaEarlyExit) {
+                const auto& headCenterVec = grid.getFlatHeadCenterDistancesFloat();
+                if (!headCenterVec.empty()) {
+                    flatHeadCenterDistPtr = headCenterVec.data();
+                    useHeadSubspaceBall = true;
+                }
+                clusterHeadCenterDist.assign(clusters.size(), std::numeric_limits<double>::infinity());
+                const double* qCenterPtr = qRotDouble.data();
+                for (std::size_t c = 0; c < clusters.size(); ++c) {
+                    const auto& cl = clusters[c];
+                    if (cl.flatCount > 0 && cl.meanFloat.size() == dim) {
+                        const float* mPtr = cl.meanFloat.data();
+                        double headSq = 0.0;
+                        for (std::size_t d = 0; d < pcaHeadDim; ++d) {
+                            const double diff = qCenterPtr[d] - static_cast<double>(mPtr[d]);
+                            headSq += diff * diff;
+                        }
+                        double tailSq = 0.0;
+                        for (std::size_t d = pcaHeadDim; d < dim; ++d) {
+                            const double diff = qCenterPtr[d] - static_cast<double>(mPtr[d]);
+                            tailSq += diff * diff;
+                        }
+                        clusterHeadCenterDist[c] = std::sqrt(headSq);
+                        clusterCenterDist[c] = std::sqrt(headSq + tailSq);
+                        ++ballCentroidEvals;
+                    }
+                }
+            } else {
+                const double* qCenterPtr = q.data();
+                for (std::size_t c = 0; c < clusters.size(); ++c) {
+                    const auto& cl = clusters[c];
+                    if (cl.flatCount > 0 && cl.meanFloat.size() == dim) {
+                        clusterCenterDist[c] =
+                            computeL2DistanceDoubleFloatRaw(qCenterPtr, cl.meanFloat.data(), dim);
+                        ++ballCentroidEvals;
+                    }
                 }
             }
             useBallPruning = (ballCentroidEvals > 0);
@@ -199,19 +231,47 @@ struct FastQueryContext {
         return epsScale * mag;
     }
 
+    inline double fullAnnulusThreshold(std::size_t clusterIdx, double bound) const noexcept {
+        if (!useHeadSubspaceBall || !std::isfinite(bound) ||
+            clusterIdx >= clusterCenterDist.size()) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const double dcFull = clusterCenterDist[clusterIdx];
+        return bound + ballEps(dcFull, bound);
+    }
+
+    inline bool isPrunedByFullAnnulus(std::size_t flatIdx,
+                                      double dcFull,
+                                      double fullThresh) const noexcept {
+        if (!useHeadSubspaceBall || flatCenterDistPtr == nullptr || !std::isfinite(fullThresh)) {
+            return false;
+        }
+        return std::abs(static_cast<double>(flatCenterDistPtr[flatIdx]) - dcFull) > fullThresh;
+    }
+
     inline bool isClusterPruned(std::size_t clusterIdx,
                                 const Cluster& cluster,
                                 double bound) const noexcept {
         if (cluster.flatCount == 0) {
             return true;
         }
-        if (std::isfinite(bound) && useBallPruning && clusterIdx < clusterCenterDist.size() &&
-            cluster.coveringRadius >= 0.0) {
-            const double dc = clusterCenterDist[clusterIdx];
-            const double eps = ballEps(dc, bound);
-            if ((dc - cluster.coveringRadius) > bound + eps ||
-                (cluster.minCenterDist - dc) > bound + eps) {
-                return true;
+        if (std::isfinite(bound) && useBallPruning) {
+            if (useHeadSubspaceBall && clusterIdx < clusterHeadCenterDist.size() &&
+                cluster.headCoveringRadius >= 0.0) {
+                const double dcH = clusterHeadCenterDist[clusterIdx];
+                const double epsH = ballEps(dcH, bound);
+                if ((dcH - cluster.headCoveringRadius) > bound + epsH ||
+                    (cluster.minHeadCenterDist - dcH) > bound + epsH) {
+                    return true;
+                }
+            }
+            if (clusterIdx < clusterCenterDist.size() && cluster.coveringRadius >= 0.0) {
+                const double dc = clusterCenterDist[clusterIdx];
+                const double eps = ballEps(dc, bound);
+                if ((dc - cluster.coveringRadius) > bound + eps ||
+                    (cluster.minCenterDist - dc) > bound + eps) {
+                    return true;
+                }
             }
         }
         return mGrid.canPruneCluster(cluster, qPivDists, bound);
@@ -223,26 +283,42 @@ struct FastQueryContext {
         double bound) const noexcept {
         const std::size_t begin = cluster.flatOffset;
         const std::size_t end = begin + cluster.flatCount;
-        if (!useBallPruning || flatCenterDistPtr == nullptr || !std::isfinite(bound) ||
-            clusterIdx >= clusterCenterDist.size() || cluster.flatCount == 0) {
+        if (!useBallPruning || !std::isfinite(bound) || cluster.flatCount == 0) {
             return {begin, end};
         }
-        const double dc = clusterCenterDist[clusterIdx];
+        const float* arrPtr = nullptr;
+        double dc = 0.0;
+        double minR = 0.0;
+        double maxR = 0.0;
+        if (useHeadSubspaceBall && flatHeadCenterDistPtr != nullptr &&
+            clusterIdx < clusterHeadCenterDist.size() && cluster.headCoveringRadius >= 0.0) {
+            arrPtr = flatHeadCenterDistPtr;
+            dc = clusterHeadCenterDist[clusterIdx];
+            minR = cluster.minHeadCenterDist;
+            maxR = cluster.headCoveringRadius;
+        } else if (flatCenterDistPtr != nullptr && clusterIdx < clusterCenterDist.size() &&
+                   cluster.coveringRadius >= 0.0) {
+            arrPtr = flatCenterDistPtr;
+            dc = clusterCenterDist[clusterIdx];
+            minR = cluster.minCenterDist;
+            maxR = cluster.coveringRadius;
+        } else {
+            return {begin, end};
+        }
         const double eps = ballEps(dc, bound);
         const double lowD = dc - bound - eps;
         const double highD = dc + bound + eps;
-        const float* basePtr = flatCenterDistPtr + begin;
-        const float* endPtr = flatCenterDistPtr + end;
+        const float* basePtr = arrPtr + begin;
+        const float* endPtr = arrPtr + end;
 
-        const float* loPtr = (lowD > cluster.minCenterDist && lowD > 0.0)
+        const float* loPtr = (lowD > minR && lowD > 0.0)
             ? std::lower_bound(basePtr, endPtr, static_cast<float>(lowD))
             : basePtr;
         if (loPtr == endPtr) {
             return {end, end};
         }
         const float* hiPtr =
-            (highD < cluster.coveringRadius &&
-             highD < static_cast<double>(std::numeric_limits<float>::max()))
+            (highD < maxR && highD < static_cast<double>(std::numeric_limits<float>::max()))
                 ? std::upper_bound(loPtr, endPtr, static_cast<float>(highD))
                 : endPtr;
         return {
@@ -256,21 +332,31 @@ struct FastQueryContext {
         std::size_t tileBegin,
         std::size_t tileEnd,
         double bound) const noexcept {
-        if (tileBegin >= tileEnd || !useBallPruning || flatCenterDistPtr == nullptr ||
-            !std::isfinite(bound) || clusterIdx >= clusterCenterDist.size()) {
+        if (tileBegin >= tileEnd || !useBallPruning || !std::isfinite(bound)) {
             return {tileBegin, tileEnd};
         }
-        const double dc = clusterCenterDist[clusterIdx];
+        const float* arrPtr = nullptr;
+        double dc = 0.0;
+        if (useHeadSubspaceBall && flatHeadCenterDistPtr != nullptr &&
+            clusterIdx < clusterHeadCenterDist.size()) {
+            arrPtr = flatHeadCenterDistPtr;
+            dc = clusterHeadCenterDist[clusterIdx];
+        } else if (flatCenterDistPtr != nullptr && clusterIdx < clusterCenterDist.size()) {
+            arrPtr = flatCenterDistPtr;
+            dc = clusterCenterDist[clusterIdx];
+        } else {
+            return {tileBegin, tileEnd};
+        }
         const double eps = ballEps(dc, bound);
         const double lowD = dc - bound - eps;
         const double highD = dc + bound + eps;
-        const double tileMinR = static_cast<double>(flatCenterDistPtr[tileBegin]);
-        const double tileMaxR = static_cast<double>(flatCenterDistPtr[tileEnd - 1]);
+        const double tileMinR = static_cast<double>(arrPtr[tileBegin]);
+        const double tileMaxR = static_cast<double>(arrPtr[tileEnd - 1]);
         if (tileMaxR < lowD || tileMinR > highD) {
             return {tileEnd, tileEnd};
         }
-        const float* basePtr = flatCenterDistPtr + tileBegin;
-        const float* endPtr = flatCenterDistPtr + tileEnd;
+        const float* basePtr = arrPtr + tileBegin;
+        const float* endPtr = arrPtr + tileEnd;
         const float* loPtr = (lowD > tileMinR && lowD > 0.0)
             ? std::lower_bound(basePtr, endPtr, static_cast<float>(lowD))
             : basePtr;
@@ -278,8 +364,7 @@ struct FastQueryContext {
             return {tileEnd, tileEnd};
         }
         const float* hiPtr =
-            (highD < tileMaxR &&
-             highD < static_cast<double>(std::numeric_limits<float>::max()))
+            (highD < tileMaxR && highD < static_cast<double>(std::numeric_limits<float>::max()))
                 ? std::upper_bound(loPtr, endPtr, static_cast<float>(highD))
                 : endPtr;
         return {
@@ -627,7 +712,12 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
             }
 
             ++outStats.clustersVisited;
+            const double dcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[cIdx] : 0.0;
+            double fullThresh = ctx.fullAnnulusThreshold(cIdx, bestDist);
             for (std::size_t f = sliceBegin; f < sliceEnd; ++f) {
+                if (ctx.isPrunedByFullAnnulus(f, dcFull, fullThresh)) {
+                    continue;
+                }
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
                 }
@@ -643,6 +733,7 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                     fPivThresh = ctx.floatPivThreshold(bestDist);
                     dPivThresh = ctx.doublePivThreshold(bestDist);
                     boundSqFloat = ctx.floatL2SqThreshold(bestDist);
+                    fullThresh = ctx.fullAnnulusThreshold(cIdx, bestDist);
                 }
             }
         }
@@ -682,6 +773,8 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
     // Phase 1: Parallel tile scan across Acl[seedOrderIdx] to establish tight bound r_1 ~ r*
     {
         ++outStats.clustersVisited;
+        const std::size_t seedClusterIdx = cda[seedOrderIdx].first;
+        const double seedDcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[seedClusterIdx] : 0.0;
         const std::size_t seedCount = seedSlice.second - seedSlice.first;
         const std::size_t phase1TileSize =
             std::max<std::size_t>(1, (seedCount + numWorkers - 1) / numWorkers);
@@ -706,6 +799,7 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                 float fPivThresh = ctx.floatPivThreshold(bound);
                 double dPivThresh = ctx.doublePivThreshold(bound);
                 float boundSqFloat = ctx.floatL2SqThreshold(bound);
+                double fullThresh = ctx.fullAnnulusThreshold(seedClusterIdx, bound);
 
                 for (std::size_t f = b; f < e; ++f) {
                     if (((f - b) & 31u) == 0u) {
@@ -716,7 +810,11 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                             fPivThresh = ctx.floatPivThreshold(bound);
                             dPivThresh = ctx.doublePivThreshold(bound);
                             boundSqFloat = ctx.floatL2SqThreshold(bound);
+                            fullThresh = ctx.fullAnnulusThreshold(seedClusterIdx, bound);
                         }
+                    }
+                    if (ctx.isPrunedByFullAnnulus(f, seedDcFull, fullThresh)) {
+                        continue;
                     }
                     if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                         continue;
@@ -735,6 +833,7 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                             fPivThresh = ctx.floatPivThreshold(bound);
                             dPivThresh = ctx.doublePivThreshold(bound);
                             boundSqFloat = ctx.floatL2SqThreshold(bound);
+                            fullThresh = ctx.fullAnnulusThreshold(seedClusterIdx, bound);
                             atomicTightenMin(sharedBest, d);
                         }
                     }
@@ -849,6 +948,8 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                 clusterTouched[tile.surviveIdx].store(1, std::memory_order_relaxed);
             }
 
+            const double tileDcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[tile.clusterIdx] : 0.0;
+            double fullThresh = ctx.fullAnnulusThreshold(tile.clusterIdx, bound);
             for (std::size_t f = scanBegin; f < scanEnd; ++f) {
                 if (((f - scanBegin) & 31u) == 0u) {
                     const double refreshed =
@@ -858,7 +959,11 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                         fPivThresh = ctx.floatPivThreshold(bound);
                         dPivThresh = ctx.doublePivThreshold(bound);
                         boundSqFloat = ctx.floatL2SqThreshold(bound);
+                        fullThresh = ctx.fullAnnulusThreshold(tile.clusterIdx, bound);
                     }
+                }
+                if (ctx.isPrunedByFullAnnulus(f, tileDcFull, fullThresh)) {
+                    continue;
                 }
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
@@ -877,6 +982,7 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                         fPivThresh = ctx.floatPivThreshold(bound);
                         dPivThresh = ctx.doublePivThreshold(bound);
                         boundSqFloat = ctx.floatL2SqThreshold(bound);
+                        fullThresh = ctx.fullAnnulusThreshold(tile.clusterIdx, bound);
                         atomicTightenMin(sharedBest, d);
                     }
                 }
@@ -1001,7 +1107,12 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
             }
 
             ++outStats.clustersVisited;
+            const double dcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[cIdx] : 0.0;
+            double fullThresh = ctx.fullAnnulusThreshold(cIdx, bound);
             for (std::size_t f = sliceBegin; f < sliceEnd; ++f) {
+                if (ctx.isPrunedByFullAnnulus(f, dcFull, fullThresh)) {
+                    continue;
+                }
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
                 }
@@ -1016,6 +1127,7 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                     fPivThresh = ctx.floatPivThreshold(bound);
                     dPivThresh = ctx.doublePivThreshold(bound);
                     boundSqFloat = ctx.floatL2SqThreshold(bound);
+                    fullThresh = ctx.fullAnnulusThreshold(cIdx, bound);
                 }
             }
         }
@@ -1075,6 +1187,8 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                 float fPivThresh = ctx.floatPivThreshold(bound);
                 double dPivThresh = ctx.doublePivThreshold(bound);
                 float boundSqFloat = ctx.floatL2SqThreshold(bound);
+                const double seedDcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[cIdx] : 0.0;
+                double fullThresh = ctx.fullAnnulusThreshold(cIdx, bound);
 
                 for (std::size_t f = b; f < e; ++f) {
                     if (((f - b) & 31u) == 0u) {
@@ -1087,7 +1201,11 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                             fPivThresh = ctx.floatPivThreshold(bound);
                             dPivThresh = ctx.doublePivThreshold(bound);
                             boundSqFloat = ctx.floatL2SqThreshold(bound);
+                            fullThresh = ctx.fullAnnulusThreshold(cIdx, bound);
                         }
+                    }
+                    if (ctx.isPrunedByFullAnnulus(f, seedDcFull, fullThresh)) {
+                        continue;
                     }
                     if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                         continue;
@@ -1103,6 +1221,7 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                         fPivThresh = ctx.floatPivThreshold(bound);
                         dPivThresh = ctx.doublePivThreshold(bound);
                         boundSqFloat = ctx.floatL2SqThreshold(bound);
+                        fullThresh = ctx.fullAnnulusThreshold(cIdx, bound);
                         atomicTightenMin(sharedPhase1Bound, bound);
                     }
                 }
@@ -1212,6 +1331,8 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                     clusterTouched[tile.surviveIdx].store(1, std::memory_order_relaxed);
                 }
 
+                const double tileDcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[tile.clusterIdx] : 0.0;
+                double fullThresh = ctx.fullAnnulusThreshold(tile.clusterIdx, bound);
                 for (std::size_t f = scanBegin; f < scanEnd; ++f) {
                     if (((f - scanBegin) & 31u) == 0u) {
                         double refreshed = sharedKthDist.load(std::memory_order_relaxed);
@@ -1223,7 +1344,11 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                             fPivThresh = ctx.floatPivThreshold(bound);
                             dPivThresh = ctx.doublePivThreshold(bound);
                             boundSqFloat = ctx.floatL2SqThreshold(bound);
+                            fullThresh = ctx.fullAnnulusThreshold(tile.clusterIdx, bound);
                         }
+                    }
+                    if (ctx.isPrunedByFullAnnulus(f, tileDcFull, fullThresh)) {
+                        continue;
                     }
                     if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                         continue;
@@ -1239,6 +1364,7 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                         fPivThresh = ctx.floatPivThreshold(bound);
                         dPivThresh = ctx.doublePivThreshold(bound);
                         boundSqFloat = ctx.floatL2SqThreshold(bound);
+                        fullThresh = ctx.fullAnnulusThreshold(tile.clusterIdx, bound);
                         atomicTightenMin(sharedKthDist, bound);
                     }
                 }
@@ -1338,9 +1464,15 @@ std::vector<MetricObject> MGridQuery::executeRangeSearch(const QueryParameter& p
     if (!useParallel) {
         std::vector<Candidate> matches;
         for (std::size_t sIdx = 0; sIdx < survivingClusters.size(); ++sIdx) {
+            const std::size_t cIdx = survivingClusters[sIdx];
+            const double dcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[cIdx] : 0.0;
+            const double fullThresh = ctx.fullAnnulusThreshold(cIdx, radius);
             const std::size_t sliceBegin = survivingSlices[sIdx].first;
             const std::size_t sliceEnd = survivingSlices[sIdx].second;
             for (std::size_t f = sliceBegin; f < sliceEnd; ++f) {
+                if (ctx.isPrunedByFullAnnulus(f, dcFull, fullThresh)) {
+                    continue;
+                }
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
                 }
@@ -1395,7 +1527,12 @@ std::vector<MetricObject> MGridQuery::executeRangeSearch(const QueryParameter& p
                 break;
             }
             const ClusterTile& tile = tiles[tIdx];
+            const double tileDcFull = ctx.useHeadSubspaceBall ? ctx.clusterCenterDist[tile.clusterIdx] : 0.0;
+            const double fullThresh = ctx.fullAnnulusThreshold(tile.clusterIdx, radius);
             for (std::size_t f = tile.beginFlat; f < tile.endFlat; ++f) {
+                if (ctx.isPrunedByFullAnnulus(f, tileDcFull, fullThresh)) {
+                    continue;
+                }
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
                 }

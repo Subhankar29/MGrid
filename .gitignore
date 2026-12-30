@@ -16,6 +16,8 @@ bench_results/
 bench_results_kaggle/
 bench_results_kaggle_1m/
 bench_results_kaggle_pca_1m/
+bench_results_kaggle_dual_1m/
+bench_results_kaggle_gpu_1m/
 *.mmap
 *.hdf5
 *.fvecs

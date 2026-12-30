@@ -379,6 +379,7 @@ void MGrid::buildIndex(int requestedPivots, int requestedRings, int requestedClu
     flatHeadFloat_.clear();
     flatTailFloat_.clear();
     flatCenterDistFloat_.clear();
+    flatHeadCenterDistFloat_.clear();
     mmapTailRegion_.reset();
     epsScale_ = (8.0 + 2.0) * std::numeric_limits<double>::epsilon();
 
@@ -1837,6 +1838,7 @@ std::size_t MGrid::estimatedMemoryBytes() const noexcept {
     bytes += flatHeadFloat_.capacity() * sizeof(float);
     bytes += flatTailFloat_.capacity() * sizeof(float);
     bytes += flatCenterDistFloat_.capacity() * sizeof(float);
+    bytes += flatHeadCenterDistFloat_.capacity() * sizeof(float);
     bytes += idToFlatIdx_.capacity() * sizeof(int);
     bytes += flatPivotDists_.capacity() * sizeof(double);
     bytes += flatPivotDistsFloat_.capacity() * sizeof(float);
@@ -2548,6 +2550,9 @@ MGrid MGrid::buildFromFlatFloat(
     grid.useBallPruning_ = ballMode;
     if (grid.useBallPruning_) {
         grid.flatCenterDistFloat_.resize(count, 0.0f);
+        if (grid.pcaEnabled_) {
+            grid.flatHeadCenterDistFloat_.resize(count, 0.0f);
+        }
     }
 
     const bool writeMMapFile =
@@ -2628,19 +2633,71 @@ MGrid MGrid::buildFromFlatFloat(
         std::iota(perm.begin(), perm.end(), static_cast<std::size_t>(0));
         if (grid.useBallPruning_) {
             std::vector<double> centerDists(cnt, 0.0);
-            for (std::size_t j = 0; j < cnt; ++j) {
-                centerDists[j] = computeL2DistanceFloatRaw(rowPtr(j), cluster.meanFloat.data(), dim);
-            }
-            std::sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
-                if (centerDists[a] != centerDists[b]) {
-                    return centerDists[a] < centerDists[b];
+            std::vector<double> headDists;
+            if (grid.pcaEnabled_) {
+                headDists.resize(cnt, 0.0);
+                for (std::size_t j = 0; j < cnt; ++j) {
+                    const float* rPtr = rowPtr(j);
+                    const double headSq = [&]() noexcept {
+                        double s = 0.0;
+                        const float* mPtr = cluster.meanFloat.data();
+                        for (std::size_t d = 0; d < grid.pcaHeadDim_; ++d) {
+                            const double diff = static_cast<double>(rPtr[d]) - static_cast<double>(mPtr[d]);
+                            s += diff * diff;
+                        }
+                        return s;
+                    }();
+                    double tailSq = 0.0;
+                    const float* mPtr = cluster.meanFloat.data();
+                    for (std::size_t d = grid.pcaHeadDim_; d < dim; ++d) {
+                        const double diff = static_cast<double>(rPtr[d]) - static_cast<double>(mPtr[d]);
+                        tailSq += diff * diff;
+                    }
+                    headDists[j] = std::sqrt(headSq);
+                    centerDists[j] = std::sqrt(headSq + tailSq);
                 }
-                return origIds[a] < origIds[b];
-            });
-            cluster.minCenterDist = centerDists[perm.front()];
-            cluster.coveringRadius = centerDists[perm.back()];
-            for (std::size_t pos = 0; pos < cnt; ++pos) {
-                grid.flatCenterDistFloat_[begin + pos] = static_cast<float>(centerDists[perm[pos]]);
+                std::sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
+                    if (headDists[a] != headDists[b]) {
+                        return headDists[a] < headDists[b];
+                    }
+                    if (centerDists[a] != centerDists[b]) {
+                        return centerDists[a] < centerDists[b];
+                    }
+                    return origIds[a] < origIds[b];
+                });
+                cluster.minHeadCenterDist = headDists[perm.front()];
+                cluster.headCoveringRadius = headDists[perm.back()];
+                double minFull = centerDists[0];
+                double maxFull = centerDists[0];
+                for (std::size_t j = 1; j < cnt; ++j) {
+                    if (centerDists[j] < minFull) {
+                        minFull = centerDists[j];
+                    }
+                    if (centerDists[j] > maxFull) {
+                        maxFull = centerDists[j];
+                    }
+                }
+                cluster.minCenterDist = minFull;
+                cluster.coveringRadius = maxFull;
+                for (std::size_t pos = 0; pos < cnt; ++pos) {
+                    grid.flatHeadCenterDistFloat_[begin + pos] = static_cast<float>(headDists[perm[pos]]);
+                    grid.flatCenterDistFloat_[begin + pos] = static_cast<float>(centerDists[perm[pos]]);
+                }
+            } else {
+                for (std::size_t j = 0; j < cnt; ++j) {
+                    centerDists[j] = computeL2DistanceFloatRaw(rowPtr(j), cluster.meanFloat.data(), dim);
+                }
+                std::sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
+                    if (centerDists[a] != centerDists[b]) {
+                        return centerDists[a] < centerDists[b];
+                    }
+                    return origIds[a] < origIds[b];
+                });
+                cluster.minCenterDist = centerDists[perm.front()];
+                cluster.coveringRadius = centerDists[perm.back()];
+                for (std::size_t pos = 0; pos < cnt; ++pos) {
+                    grid.flatCenterDistFloat_[begin + pos] = static_cast<float>(centerDists[perm[pos]]);
+                }
             }
         }
 

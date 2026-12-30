@@ -616,18 +616,20 @@ def main() -> int:
     if not mgrid_bin.exists():
         raise FileNotFoundError(f"MGridBench binary not found at {mgrid_bin}. Build with cmake first.")
 
-    # Benchmark M-Grid Baseline alongside exact PCA Split-Head Early-Exit and PCA + Ball/Annulus Pruning.
+    # Benchmark M-Grid Baseline alongside exact PCA Split-Head Early-Exit and PCA + Dual Annulus Pruning.
     # Each variant runs in its own isolated OS subprocess for clean Peak RSS measurement.
     mgrid_variants = [
-        ("base", "Baseline", 0, 0, 32),
+        ("base", "Baseline", 0, 0, 32, args.clusters),
     ]
     if args.metric == "l2" and d >= 16 and n >= 100:
         head_dim = min(32, max(8, (d // 4) & ~7)) if d < 64 else 32
-        mgrid_variants.append(("pca", f"PCA-EE(H={head_dim})", 1, 0, head_dim))
-        mgrid_variants.append(("pca_ball", f"PCA-EE+Ball(H={head_dim})", 1, 1, head_dim))
+        mgrid_variants.append(("pca", f"PCA-EE(H={head_dim})", 1, 0, head_dim, args.clusters))
+        mgrid_variants.append(("pca_dual", f"PCA-EE+DualAnnulus(H={head_dim},C={args.clusters})", 1, 1, head_dim, args.clusters))
+        if d >= 64 and n >= 100000 and args.clusters < 1024:
+            mgrid_variants.append(("pca_dual_c1024", f"PCA-EE+DualAnnulus(H={head_dim},C=1024)", 1, 1, head_dim, 1024))
 
     piv_count = args.pivots
-    for tag, label_suffix, pca_flag, ball_flag, head_dim in mgrid_variants:
+    for tag, label_suffix, pca_flag, ball_flag, head_dim, cl_count in mgrid_variants:
         mgrid_json = out_dir / f"mgrid_{tag}_ram_p{piv_count}.json"
         cmd = [
             str(mgrid_bin),
@@ -637,7 +639,7 @@ def main() -> int:
             "--k", str(args.k),
             "--pivots", str(piv_count),
             "--rings", str(args.rings),
-            "--clusters", str(args.clusters),
+            "--clusters", str(cl_count),
             "--metric", args.metric,
             "--pseudo-grid", str(args.pseudo_grid),
             "--pca-early-exit", str(pca_flag),

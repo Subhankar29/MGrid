@@ -64,7 +64,8 @@ private:
     std::vector<float> pcaBasisFloat_; // float32 copy of Q
     std::vector<float> flatHeadFloat_; // activeCount_ x pcaHeadDim_ contiguous head coords
     std::vector<float> flatTailFloat_; // activeCount_ x pcaTailDim_ (RAM mode)
-    std::vector<float> flatCenterDistFloat_; // activeCount_ sorted-per-cluster d(x, cluster.meanFloat)
+    std::vector<float> flatCenterDistFloat_; // activeCount_ d(x, cluster.meanFloat) in full D dims
+    std::vector<float> flatHeadCenterDistFloat_; // activeCount_ sorted-per-cluster d_H(x'_H, cluster.meanFloat_H)
     std::shared_ptr<MGridMMapRegion> mmapTailRegion_; // optional POSIX mmap for tail coords
 
     const float* flatFloatDataPtr() const noexcept;
@@ -165,6 +166,10 @@ public:
     const std::vector<double>& getFlatPivotDistances() const noexcept { return flatPivotDists_; }
     const std::vector<float>& getFlatPivotDistancesFloat() const noexcept { return flatPivotDistsFloat_; }
     const std::vector<float>& getFlatCenterDistancesFloat() const noexcept { return flatCenterDistFloat_; }
+    const std::vector<float>& getFlatHeadCenterDistancesFloat() const noexcept { return flatHeadCenterDistFloat_; }
+    const std::vector<double>& getPcaMean() const noexcept { return pcaMean_; }
+    const std::vector<double>& getPcaBasisDouble() const noexcept { return pcaBasis_; }
+    const std::vector<float>& getPcaBasisFloat() const noexcept { return pcaBasisFloat_; }
     const std::vector<int>& getFlatObjectIds() const noexcept { return flatObjectIds_; }
     const std::vector<int>& getFlatSlotIndices() const noexcept { return flatSlotIndices_; }
     double getPruningEpsScale() const noexcept { return epsScale_; }
