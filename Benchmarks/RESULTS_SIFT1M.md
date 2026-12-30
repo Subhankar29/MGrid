@@ -92,5 +92,44 @@ Same VM ablation comparing baseline M-Grid, PCA Split-Head/Tail early exit (`16 
    - **High-128D Covering Radius Inflation**: Because `coveringRadius` in Version 6 was computed in full 128D space (where noisy tail dimensions `33..127` inflate $R_c$), `302 / 400` clusters still survived Level-2 pruning.
 
 ### Next Steps
-1. **32D-Subspace Dual Annulus Pruning (`feat/pca-dual-annulus-gpu`)**: Because any orthogonal projection is 1-Lipschitz, $\|q - x\|_2 \ge \|q_{1..32} - x_{1..32}\|_2 \ge |d_H(q, \mu_c) - r_{i,H}|$. Sorting each cluster by exact 32D-head distance $r_{i,H}$, adding a tighter 32D covering ball check, and applying an $O(1)$ per-object 128D annulus filter cuts DRAM traffic and overlapping clusters while keeping 100% exactness — tested at both `C = 400` and `C = 1,024`.
-2. **CUDA GPU Exact M-Grid Evaluation**: Because M-Grid's contiguous dual-annulus scans fit GPU memory bandwidth (`~320 GB/s` on T4 vs. `~11.5 GB/s` CPU) far better than pointer-chasing graph walks, benchmark a warp-ballot coalesced exact CUDA implementation (`Benchmarks/MGridGpuBench.cu`) against both HNSW and `FAISS-GPU IndexFlatL2` on Kaggle T4.
+1. **32D-Subspace Dual Annulus Pruning (`feat/pca-dual-annulus-gpu`)** — *Completed in Version 7 below.*
+2. **CUDA GPU Exact M-Grid Evaluation (`Benchmarks/MGridGpuBench.cu`, commit `dd9475d`)** — *Pushed & running as Kaggle T4 GPU Version 8 (pending results pull).*
+
+---
+
+## 4. Kaggle Version 7: Exact 32D-Subspace Dual Annulus Pruning (`N = 1,000,000`, `P = 6`, `R = 12`, `H = 32`, `C = 400` & `C = 1024`)
+
+Branch `feat/pca-dual-annulus-gpu` (commit `9e0e706`), verified locally with **5/5 suites, `20,007/20,007` assertions + UBSan clean**. Adds exact 32D PCA-head covering bounds (`minHeadCenterDist`, `headCoveringRadius`), sorts each cluster by ascending 32D-head distance for $O(\log |C|)$ binary-search slicing, and checks an $O(1)$ per-object 128D annulus filter before pivot bounds.
+
+> **VM Normalization Note:** Kaggle assigned a slightly faster CPU node for Version 7 (`faiss_flat_1t`: `31.0 QPS` vs `20.2 QPS` in V6). All QPS speedups below are compared **strictly against baselines on the same Version 7 VM**. Distance evaluations and visited clusters are 100% hardware-independent.
+
+| Engine / Variant | Run | Recall@10 | QPS | Speedup vs. Base | p50 (µs) | p99 (µs) | Avg Evals / 1M | Prune Ratio | Clusters Visited | Build (s) | Index RAM (MB) | Peak RSS (MB) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| MGrid Baseline (`mmap`) | `seq` | 0.9994 | 42.2 | 1.00× | 22,437.4 | 42,553.2 | 468,911 | 2.13× | 255.6 / 400 | 19.1 | 30.7 | 1,036.5 |
+| MGrid + PCA-EE (`H=32`, `mmap`) | `seq` | 0.9994 | 77.0 | **1.82×** | 12,414.7 | 23,788.5 | 468,923 | 2.13× | 255.6 / 400 | 20.2 | 153.0 | 1,036.5 |
+| **MGrid + DualAnnulus (`C=400`, `mmap`)** | `seq` | **0.9994** | **104.6** | **2.48×** | **9,782.7** | **17,166.7** | **385,432** | **2.59×** | **271.8 / 400** | **5.5** | 161.6 | **1,036.5** |
+| **MGrid + DualAnnulus (`C=1024`, `mmap`)** | `seq` | **0.9994** | **105.3** | **2.49×** | **9,698.1** | **16,883.3** | **362,817** | **2.76×** | 618.9 / 1024 | 17.4 | 163.4 | **1,036.5** |
+| MGrid Baseline (`mmap`) | `par_4t` | 0.9994 | 102.0 | 1.00× | 9,279.4 | 17,406.3 | 486,981 | 2.05× | 263.2 / 400 | 19.1 | 30.7 | 1,036.5 |
+| MGrid + PCA-EE (`H=32`, `mmap`) | `par_4t` | 0.9994 | 158.1 | **1.55×** | 6,074.2 | 11,016.5 | 486,695 | 2.05× | 262.8 / 400 | 20.2 | 153.0 | 1,036.5 |
+| **MGrid + DualAnnulus (`C=400`, `mmap`)** | `par_4t` | **0.9994** | **206.9** | **2.03×** | **4,928.9** | **8,556.0** | **394,682** | **2.53×** | **276.4 / 400** | **5.5** | 161.6 | **1,036.5** |
+| MGrid + DualAnnulus (`C=1024`, `mmap`) | `par_4t` | 0.9994 | 195.6 | 1.92× | 5,161.4 | 9,005.5 | **372,857** | **2.68×** | 631.5 / 1024 | 17.4 | 163.4 | 1,036.5 |
+| MGrid Baseline (`mmap`) | `batch_4t` | 0.9994 | 119.3 | 1.00× | 31,808.7 | 63,113.3 | 468,911 | 2.13× | 255.6 / 400 | 19.1 | 30.7 | 1,036.5 |
+| MGrid + DualAnnulus (`C=400`, RAM) | `batch_4t` | 0.9994 | 277.4 | **2.33×** | 14,779.6 | 25,870.0 | 385,432 | 2.59× | 271.8 / 400 | 5.6 | — | 1,603.9 |
+| **MGrid + DualAnnulus (`C=1024`, `mmap`)** | `batch_4t` | **0.9994** | **279.4** | **2.34×** | **14,681.2** | **25,329.2** | **362,817** | **2.76×** | 618.9 / 1024 | 17.4 | 163.4 | **1,036.5** |
+
+### Head-to-Head vs. SOTA Baselines (Kaggle Version 7, Same VM)
+
+| Engine | Exact Guarantee? | Recall@10 | Single-Query QPS | p50 (ms) | Build (s) | Peak RSS (MB) |
+|---|---|---:|---:|---:|---:|---:|
+| **`M-Grid DualAnnulus C=400 (mmap, 4t)`** | **Yes (100% exact)** | **0.9994** | **206.9** | **4.93** | **5.5** | **1,036.5** |
+| `FAISS IndexFlatL2` (`1t` / `4t`) | Yes (exact brute force) | 0.9994 | 31.0 / 19.7 | 32.10 / 50.05 | 0.22 | 1,048.5 |
+| `FAISS IndexIVFFlat` (`nprobe=400`) | Yes (exact full scan) | 0.9994 | 30.8 | 32.39 | 2.52 | 1,259.8 |
+| `FAISS IndexIVFFlat` (`nprobe=64`) | No (approx, 16% scan) | 0.9994 | 183.9 | 5.45 | 2.52 | 1,259.8 |
+| `USearch HNSW` (`ef=256`) | No (approx graph) | 0.9980 | 465.9 | 2.21 | 273.5 | 1,398.8 |
+| `hnswlib` (`ef=256`) | No (approx graph) | 0.9982 | 1,193.2 | 0.86 | 156.1 | 1,395.5 |
+| `FAISS HNSW` (`ef=256`) | No (approx graph) | 0.9984 | 1,211.1 | 0.84 | 148.7 | 1,316.5 |
+
+### Hardware-Independent Gains Over Version 6 (128D-Only Annulus)
+- **`C = 400`:** Visited clusters dropped **`302.4 → 276.4 / 400`** (**-26.0 clusters**), distance evals dropped **`422,564 → 394,682`** (**-27,882 evals**, `2.37× → 2.53×` par / `2.42× → 2.59×` seq prune), beating approximate **`FAISS IVF (nprobe=64)`** (`206.9` vs `183.9 QPS`) and running **`6.67×` faster than `FAISS Flat (1t)`** / **`10.50×` faster than `FAISS Flat (4t)`** with **`27.1×–49.7×` faster build** than HNSW!
+- **`C = 1024`:** Distance evals dropped further to **`362,817` (`2.76×` seq / `2.68×` par prune)** — **22,615 fewer evals** than `C = 400` — pushing batched throughput to **`279.4 QPS`** while keeping Peak RSS at **`1,036.5 MB`**.
+- **Version 8 (CUDA T4 GPU, pending pull):** `Benchmarks/MGridGpuBench.cu` (warp-ballot coalesced exact kernels + `faiss_gpu_flat` baseline) is pushed at commit `dd9475d` and running on Kaggle T4 GPU: https://www.kaggle.com/code/subhankar29/notebook84e2920442.

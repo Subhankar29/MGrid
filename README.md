@@ -259,6 +259,23 @@ Full benchmark tables and memory-bandwidth analysis are documented in [Benchmark
 
 **Key CLI flags (`MGridBench`):** `--pca-early-exit <0|1>`, `--ball-pruning <0|1>`, `--pca-head-dim <H>` (default `32`).
 
+### 5. Exact 32D-Subspace Dual Annulus Pruning (Kaggle Version 7, `feat/pca-dual-annulus-gpu`)
+
+Adding exact 32D PCA-head covering bounds (`minHeadCenterDist`, `headCoveringRadius`), ascending 32D-head cluster sorting for $O(\log |C|)$ binary-search slicing, and an $O(1)$ per-object 128D annulus filter (`5/5` suites, **`20,007/20,007` assertions + UBSan clean**) further improved exact SIFT-1M (`N = 1,000,000`, `P = 6`, `R = 12`, `H = 32`, same-VM Kaggle CPU comparison):
+
+| Engine / Variant | Run | Recall@10 | QPS | p50 (ms) | Avg Evals / 1M | Prune Ratio | Build (s) | Peak RSS (MB) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| MGrid Baseline (`mmap`) | `par_4t` | 0.9994* | 102.0 | 9.28 | 486,981 | 2.05× | 19.1 | 1,036.5 |
+| **MGrid + DualAnnulus (`C=400`, `mmap`)** | `seq` | **0.9994*** | **104.6** | **9.78** | **385,432** | **2.59×** | **5.5** | **1,036.5** |
+| **MGrid + DualAnnulus (`C=400`, `mmap`)** | `par_4t` | **0.9994*** | **206.9** | **4.93** | **394,682** | **2.53×** | **5.5** | **1,036.5** |
+| **MGrid + DualAnnulus (`C=1024`, `mmap`)** | `batch_4t` | **0.9994*** | **279.4** | **14.68** | **362,817** | **2.76×** | 17.4 | **1,036.5** |
+| `FAISS IndexFlatL2` (`1t` / `4t`) | exact | 0.9994* | 31.0 / 19.7 | 32.10 / 50.05 | 1,000,000 | 1.00× | 0.22 | 1,048.5 |
+| `FAISS IndexIVFFlat` (`nprobe=64`) | approx | 0.9994* | 183.9 | 5.45 | ~160,000 | — | 2.52 | 1,259.8 |
+| `FAISS HNSW` / `hnswlib` (`ef=256`) | approx | 0.9984 / 0.9982 | 1,211.1 / 1,193.2 | 0.84 / 0.86 | — | — | 148.7 / 156.1 | 1,316.5 / 1,395.5 |
+
+- **Exact single-query `206.9 QPS`** beats approximate **`FAISS IVF (nprobe=64)`** (`183.9 QPS`), runs **`6.67×` faster than `FAISS Flat (1t)`** / **`10.50×` faster than `FAISS Flat (4t)`**, cuts visited clusters **`302.4 → 276.4 / 400`** vs. Version 6, and builds **`27.1×–49.7×` faster than HNSW** (`5.5 s`).
+- **CUDA GPU Benchmark (`Benchmarks/MGridGpuBench.cu`, commit `dd9475d`):** Warp-ballot coalesced exact dual-annulus GPU engine pushed and running on Kaggle T4 GPU (Version 8, pending results pull).
+
 ---
 
 ## Reference
