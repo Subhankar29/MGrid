@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -1002,6 +1003,186 @@ void testParallelDeterminismPruningAndConcurrency() {
     }
 }
 
+// ============================================================================
+// SUITE 5: Exact Orthogonal PCA Split-Head Early Exit & Ball/Annulus Pruning
+// ============================================================================
+void testPcaEarlyExitAndBallPruningExactness() {
+    const std::size_t N = 1600;
+    const std::size_t D = 128;
+    const std::size_t Q = 40;
+    const std::size_t modes = 24;
+
+    // Generate SIFT-like non-zero-mean integer-valued 128D vectors (including close neighbors & ties)
+    std::mt19937_64 rng(20261229ULL);
+    std::uniform_int_distribution<int> centerDist(20, 220);
+    std::normal_distribution<double> noiseDist(0.0, 12.0);
+    std::uniform_int_distribution<std::size_t> modeDist(0, modes - 1);
+
+    std::vector<std::vector<float>> centers(modes, std::vector<float>(D, 0.0f));
+    for (std::size_t m = 0; m < modes; ++m) {
+        for (std::size_t d = 0; d < D; ++d) {
+            centers[m][d] = static_cast<float>(centerDist(rng));
+        }
+    }
+
+    std::vector<float> flatBase(N * D, 0.0f);
+    std::vector<OracleEntry> oracle;
+    oracle.reserve(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::size_t m = modeDist(rng);
+        std::vector<double> rowD(D, 0.0);
+        for (std::size_t d = 0; d < D; ++d) {
+            const float v = std::clamp(std::round(centers[m][d] + static_cast<float>(noiseDist(rng))),
+                                       0.0f, 255.0f);
+            flatBase[i * D + d] = v;
+            rowD[d] = static_cast<double>(v);
+        }
+        oracle.push_back(OracleEntry{static_cast<int>(i), std::move(rowD)});
+    }
+
+    // Inject near-neighbor differing by +1 in a single coordinate (min non-zero integer L2^2 gap = 1)
+    for (std::size_t d = 0; d < D; ++d) {
+        flatBase[1 * D + d] = flatBase[0 * D + d];
+    }
+    flatBase[1 * D + 127] = std::min(255.0f, flatBase[0 * D + 127] + 1.0f);
+    for (std::size_t d = 0; d < D; ++d) {
+        oracle[1].features[d] = static_cast<double>(flatBase[1 * D + d]);
+    }
+
+    std::vector<std::vector<double>> queries(Q, std::vector<double>(D, 0.0));
+    queries[0] = oracle[0].features; // Exact self-query + +1 neighbor test
+    for (std::size_t q = 1; q < Q; ++q) {
+        const std::size_t m = modeDist(rng);
+        for (std::size_t d = 0; d < D; ++d) {
+            const float v = std::clamp(std::round(centers[m][d] + static_cast<float>(noiseDist(rng))),
+                                       0.0f, 255.0f);
+            queries[q][d] = static_cast<double>(v);
+        }
+    }
+
+    auto verifyCompactEngine = [&](const std::string& label, MGrid&& grid) {
+        MG_CHECK_MSG(grid.getActiveObjectCount() == N, label + ": active count");
+
+        // Verify Q^T x' + mu exact feature recovery on sample IDs
+        for (int testId : {0, 1, 17, 513, 1599}) {
+            const MetricObject recovered = grid.getMetricObjectById(testId);
+            MG_CHECK_MSG(recovered.id == testId && recovered.features.size() == D,
+                         label + ": recovered id/dim");
+            double maxFeatErr = 0.0;
+            for (std::size_t d = 0; d < D; ++d) {
+                maxFeatErr = std::max(maxFeatErr,
+                                      std::abs(recovered.features[d] - oracle[static_cast<std::size_t>(testId)].features[d]));
+            }
+            MG_CHECK_MSG(maxFeatErr < 1e-3,
+                         label + ": feature recovery error too large (" + std::to_string(maxFeatErr) + ")");
+        }
+
+        MGridQuery engine(std::move(grid), 4);
+        std::size_t totalBallEvals = 0;
+
+        for (std::size_t q = 0; q < Q; ++q) {
+            const MetricObject qObj(queries[q]);
+            const auto bf1 = bruteForceKNN(oracle, queries[q], 1, MetricType::L2);
+            const auto bf10 = bruteForceKNN(oracle, queries[q], 10, MetricType::L2);
+            const double rad = bf10[5].distance + 1e-3;
+            const auto bfRange = bruteForceRange(oracle, queries[q], rad, MetricType::L2);
+
+            auto checkDistanceSet = [&](const std::vector<MetricObject>& got,
+                                        const std::vector<MetricObject>& expected,
+                                        const std::string& modeTag) {
+                MG_CHECK_MSG(got.size() == expected.size(),
+                             label + " " + modeTag + " q=" + std::to_string(q) + " size mismatch");
+                if (got.size() != expected.size()) {
+                    return;
+                }
+                for (std::size_t i = 0; i < got.size(); ++i) {
+                    MG_CHECK_MSG(approxEqual(got[i].distance, expected[i].distance, 1e-4, 1e-3),
+                                 label + " " + modeTag + " q=" + std::to_string(q) +
+                                     " dist mismatch at rank " + std::to_string(i));
+                }
+                // Verify returned IDs have exact oracle distance matching kth boundary
+                std::set<int> gotIds;
+                for (const auto& r : got) {
+                    gotIds.insert(r.id);
+                }
+                MG_CHECK_MSG(gotIds.size() == got.size(), label + " " + modeTag + " duplicate IDs");
+                if (!expected.empty()) {
+                    const double kthExpected = expected.back().distance;
+                    for (const auto& r : got) {
+                        const double trueD = computeL2Distance(
+                            queries[q], oracle[static_cast<std::size_t>(r.id)].features);
+                        MG_CHECK_MSG(trueD <= kthExpected + 1e-3,
+                                     label + " " + modeTag + " q=" + std::to_string(q) +
+                                         " returned non-exact id=" + std::to_string(r.id));
+                    }
+                }
+            };
+
+            QueryStats stSeq{}, stPar{};
+            const auto nnSeq = engine.searchWithStats(QueryParameter::nn(qObj, false, false), &stSeq);
+            const auto nnPar = engine.searchWithStats(QueryParameter::nn(qObj, true, true, 4), &stPar);
+            checkDistanceSet(nnSeq, bf1, "1-NN-seq");
+            checkDistanceSet(nnPar, bf1, "1-NN-par");
+            totalBallEvals += stPar.distanceEvaluations;
+
+            const auto knnSeq = engine.search(QueryParameter::knn(qObj, 10, false, false));
+            const auto knnPar = engine.search(QueryParameter::knn(qObj, 10, true, true, 4));
+            checkDistanceSet(knnSeq, bf10, "10-NN-seq");
+            checkDistanceSet(knnPar, bf10, "10-NN-par");
+
+            const auto rngSeq = engine.search(QueryParameter::range(qObj, rad, false, false));
+            const auto rngPar = engine.search(QueryParameter::range(qObj, rad, true, true, 4));
+            checkDistanceSet(rngSeq, bfRange, "Range-seq");
+            checkDistanceSet(rngPar, bfRange, "Range-par");
+        }
+
+        if (label.find("Ball") != std::string::npos) {
+            const double avgEvals = static_cast<double>(totalBallEvals) / static_cast<double>(Q);
+            MG_CHECK_MSG(avgEvals < 0.35 * static_cast<double>(N),
+                         label + ": expected strong pruning (<35% of N), got avgEvals=" +
+                             std::to_string(avgEvals));
+        }
+    };
+
+    // 1. PCA Split-Head Early Exit only (RAM)
+    {
+        MGrid g = MGrid::buildFromFlatFloat(
+            flatBase.data(), N, D, 6, 12, 24, MetricType::L2, true, "", 20, 42,
+            /*enablePcaEarlyExit=*/true, /*enableBallPruning=*/false, /*pcaHeadDim=*/32);
+        MG_CHECK(g.hasPcaEarlyExit() && !g.usesBallPruning() && g.getPcaHeadDim() == 32u);
+        verifyCompactEngine("PCA-Only-RAM", std::move(g));
+    }
+
+    // 2. PCA Split-Head Early Exit + Exact Ball/Annulus Pruning (RAM)
+    {
+        MGrid g = MGrid::buildFromFlatFloat(
+            flatBase.data(), N, D, 6, 12, 24, MetricType::L2, true, "", 20, 42,
+            /*enablePcaEarlyExit=*/true, /*enableBallPruning=*/true, /*pcaHeadDim=*/32);
+        MG_CHECK(g.hasPcaEarlyExit() && g.usesBallPruning() && g.getPcaHeadDim() == 32u);
+        verifyCompactEngine("PCA+Ball-RAM", std::move(g));
+    }
+
+    // 3. PCA Split-Head Early Exit + Exact Ball/Annulus Pruning (POSIX mmap tail)
+    {
+        const std::string mmapPath = "/tmp/mgrid_test_pca_ball_tail.mmap";
+        MGrid g = MGrid::buildFromFlatFloat(
+            flatBase.data(), N, D, 6, 12, 24, MetricType::L2, true, mmapPath, 20, 42,
+            /*enablePcaEarlyExit=*/true, /*enableBallPruning=*/true, /*pcaHeadDim=*/32);
+        MG_CHECK(g.hasPcaEarlyExit() && g.usesBallPruning() && g.isMMapBacked());
+        verifyCompactEngine("PCA+Ball-MMap", std::move(g));
+        std::remove(mmapPath.c_str());
+    }
+
+    // 4. Exact Ball/Annulus Pruning without PCA (RAM)
+    {
+        MGrid g = MGrid::buildFromFlatFloat(
+            flatBase.data(), N, D, 6, 12, 24, MetricType::L2, true, "", 20, 42,
+            /*enablePcaEarlyExit=*/false, /*enableBallPruning=*/true, /*pcaHeadDim=*/32);
+        MG_CHECK(!g.hasPcaEarlyExit() && g.usesBallPruning());
+        verifyCompactEngine("Ball-Only-RAM", std::move(g));
+    }
+}
+
 template <typename Fn>
 void runSuite(const std::string& name, Fn&& fn) {
     ++gTotalSuites;
@@ -1040,6 +1221,8 @@ int main() {
     runSuite("Suite 3: Dynamic Insert & Delete Invariants (ICDE 2005 Sec. 2.3)", testDynamicInsertAndDelete);
     runSuite("Suite 4: Parallel Determinism, Pruning Efficiency, R/W Stress & Benchmark",
              testParallelDeterminismPruningAndConcurrency);
+    runSuite("Suite 5: Exact PCA Split-Head Early-Exit & Ball/Annulus Pruning (RAM + MMap)",
+             testPcaEarlyExitAndBallPruningExactness);
 
     std::cout << "====================================================================\n"
               << "  Summary: " << (gTotalSuites - gFailedSuites) << "/" << gTotalSuites << " suites passed | "

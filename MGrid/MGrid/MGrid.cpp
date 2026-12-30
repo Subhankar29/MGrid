@@ -1,6 +1,7 @@
 #include "MGrid.h"
 #include "../Pivot/PivotIncrementalSelection.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -75,6 +76,219 @@ double computePruningEpsForDim(std::size_t dim, double d_pq, double radius) noex
     const double scale = 8.0 + 2.0 * std::sqrt(safeDim);
     const double mag = std::max({1.0, std::abs(d_pq), std::abs(radius)});
     return scale * std::numeric_limits<double>::epsilon() * mag;
+}
+
+// Pure-C++17 Cyclic Jacobi eigensolver on sample covariance matrix -> exact orthogonal Q (Q^T Q = I)
+// with rows ordered by descending variance (eigenvalue), plus sample mean for centered rotation Q(x - mu).
+bool computePcaOrthogonalBasis(const float* data,
+                               std::size_t count,
+                               std::size_t dim,
+                               std::uint64_t seed,
+                               std::vector<double>& outMean,
+                               std::vector<double>& outBasisRowMajor) {
+    if (data == nullptr || count < 2 || dim < 2) {
+        return false;
+    }
+
+    const std::size_t sampleSize = std::min<std::size_t>(count, 16384u);
+    std::vector<std::size_t> sampleIdx;
+    sampleIdx.reserve(sampleSize);
+    if (sampleSize == count) {
+        sampleIdx.resize(count);
+        std::iota(sampleIdx.begin(), sampleIdx.end(), static_cast<std::size_t>(0));
+    } else {
+        std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
+        std::unordered_map<std::size_t, std::size_t> swapped;
+        swapped.reserve(sampleSize * 2);
+        for (std::size_t i = 0; i < sampleSize; ++i) {
+            std::uniform_int_distribution<std::size_t> dist(i, count - 1);
+            const std::size_t j = dist(rng);
+            const std::size_t vi = swapped.count(i) ? swapped[i] : i;
+            const std::size_t vj = swapped.count(j) ? swapped[j] : j;
+            sampleIdx.push_back(vj);
+            swapped[j] = vi;
+        }
+    }
+
+    // 1. Sample mean
+    std::vector<double> mean(dim, 0.0);
+    for (std::size_t idx : sampleIdx) {
+        const float* row = data + idx * dim;
+        for (std::size_t d = 0; d < dim; ++d) {
+            mean[d] += static_cast<double>(row[d]);
+        }
+    }
+    const double invN = 1.0 / static_cast<double>(sampleSize);
+    for (std::size_t d = 0; d < dim; ++d) {
+        mean[d] *= invN;
+    }
+
+    // 2. Symmetric sample covariance matrix A = (1/M) sum (x - mean)(x - mean)^T
+    std::vector<double> A(dim * dim, 0.0);
+    std::vector<double> centered(dim, 0.0);
+    for (std::size_t idx : sampleIdx) {
+        const float* row = data + idx * dim;
+        for (std::size_t d = 0; d < dim; ++d) {
+            centered[d] = static_cast<double>(row[d]) - mean[d];
+        }
+        for (std::size_t i = 0; i < dim; ++i) {
+            const double ci = centered[i];
+            double* aRow = &A[i * dim];
+            for (std::size_t j = i; j < dim; ++j) {
+                aRow[j] += ci * centered[j];
+            }
+        }
+    }
+    for (std::size_t i = 0; i < dim; ++i) {
+        for (std::size_t j = i; j < dim; ++j) {
+            const double v = A[i * dim + j] * invN;
+            A[i * dim + j] = v;
+            A[j * dim + i] = v;
+        }
+    }
+
+    // 3. Cyclic Jacobi diagonalization: A <- G^T A G, V <- V G
+    std::vector<double> V(dim * dim, 0.0);
+    for (std::size_t i = 0; i < dim; ++i) {
+        V[i * dim + i] = 1.0;
+    }
+
+    const int maxSweeps = 12;
+    for (int sweep = 0; sweep < maxSweeps; ++sweep) {
+        double offSq = 0.0;
+        double diagSq = 0.0;
+        for (std::size_t i = 0; i < dim; ++i) {
+            diagSq += A[i * dim + i] * A[i * dim + i];
+            for (std::size_t j = i + 1; j < dim; ++j) {
+                const double v = A[i * dim + j];
+                offSq += v * v;
+            }
+        }
+        if (offSq <= 1e-22 * std::max(1.0, diagSq)) {
+            break;
+        }
+
+        for (std::size_t p = 0; p + 1 < dim; ++p) {
+            for (std::size_t q = p + 1; q < dim; ++q) {
+                const double apq = A[p * dim + q];
+                const double app = A[p * dim + p];
+                const double aqq = A[q * dim + q];
+                if (std::abs(apq) <= 1e-15 * std::sqrt(std::abs(app * aqq) + 1e-30)) {
+                    continue;
+                }
+
+                const double tau = (aqq - app) / (2.0 * apq);
+                const double t = (tau >= 0.0)
+                    ? (1.0 / (tau + std::hypot(1.0, tau)))
+                    : (-1.0 / (-tau + std::hypot(1.0, tau)));
+                const double c = 1.0 / std::hypot(1.0, t);
+                const double s = t * c;
+
+                A[p * dim + p] = app - t * apq;
+                A[q * dim + q] = aqq + t * apq;
+                A[p * dim + q] = 0.0;
+                A[q * dim + p] = 0.0;
+
+                for (std::size_t r = 0; r < dim; ++r) {
+                    if (r == p || r == q) {
+                        continue;
+                    }
+                    const double arp = A[r * dim + p];
+                    const double arq = A[r * dim + q];
+                    const double newArp = c * arp - s * arq;
+                    const double newArq = s * arp + c * arq;
+                    A[r * dim + p] = newArp;
+                    A[p * dim + r] = newArp;
+                    A[r * dim + q] = newArq;
+                    A[q * dim + r] = newArq;
+                }
+
+                for (std::size_t r = 0; r < dim; ++r) {
+                    const double vrp = V[r * dim + p];
+                    const double vrq = V[r * dim + q];
+                    V[r * dim + p] = c * vrp - s * vrq;
+                    V[r * dim + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+
+    // 4. Sort eigenvectors by descending eigenvalue and pack row-major into Q
+    std::vector<std::pair<double, std::size_t>> eigOrder(dim);
+    for (std::size_t i = 0; i < dim; ++i) {
+        eigOrder[i] = {A[i * dim + i], i};
+    }
+    std::sort(eigOrder.begin(), eigOrder.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+
+    outBasisRowMajor.assign(dim * dim, 0.0);
+    for (std::size_t row = 0; row < dim; ++row) {
+        const std::size_t col = eigOrder[row].second;
+        double normSq = 0.0;
+        for (std::size_t j = 0; j < dim; ++j) {
+            const double val = V[j * dim + col];
+            outBasisRowMajor[row * dim + j] = val;
+            normSq += val * val;
+        }
+        const double invNorm = (normSq > 0.0) ? (1.0 / std::sqrt(normSq)) : 0.0;
+        for (std::size_t j = 0; j < dim; ++j) {
+            outBasisRowMajor[row * dim + j] *= invNorm;
+        }
+    }
+
+    // 5. Verify strict orthogonality ||Q Q^T - I||_inf < 1e-8
+    double maxErr = 0.0;
+    for (std::size_t i = 0; i < dim; ++i) {
+        const double* qi = &outBasisRowMajor[i * dim];
+        for (std::size_t j = i; j < dim; ++j) {
+            const double* qj = &outBasisRowMajor[j * dim];
+            double dot = 0.0;
+            for (std::size_t d = 0; d < dim; ++d) {
+                dot += qi[d] * qj[d];
+            }
+            const double target = (i == j) ? 1.0 : 0.0;
+            maxErr = std::max(maxErr, std::abs(dot - target));
+        }
+    }
+    if (maxErr < 1e-8) {
+        outMean = std::move(mean);
+        return true;
+    }
+    return false;
+}
+
+void rotateRowCenteredDoubleToFloat(const float* src,
+                                    const double* pcaMean,
+                                    const double* pcaBasis,
+                                    std::size_t dim,
+                                    std::size_t outRows,
+                                    std::vector<double>& centeredScratch,
+                                    float* dst) noexcept {
+    for (std::size_t d = 0; d < dim; ++d) {
+        centeredScratch[d] = static_cast<double>(src[d]) - pcaMean[d];
+    }
+    const double* cen = centeredScratch.data();
+    const std::size_t lim = dim & ~static_cast<std::size_t>(3);
+    for (std::size_t r = 0; r < outRows; ++r) {
+        const double* qRow = pcaBasis + r * dim;
+        double s0 = 0.0;
+        double s1 = 0.0;
+        double s2 = 0.0;
+        double s3 = 0.0;
+        std::size_t c = 0;
+        for (; c < lim; c += 4) {
+            s0 += qRow[c] * cen[c];
+            s1 += qRow[c + 1] * cen[c + 1];
+            s2 += qRow[c + 2] * cen[c + 2];
+            s3 += qRow[c + 3] * cen[c + 3];
+        }
+        double tail = 0.0;
+        for (; c < dim; ++c) {
+            tail += qRow[c] * cen[c];
+        }
+        dst[r] = static_cast<float>(((s0 + s1) + (s2 + s3)) + tail);
+    }
 }
 
 int mapDistToRingInMap(
@@ -155,6 +369,17 @@ void MGrid::buildIndex(int requestedPivots, int requestedRings, int requestedClu
     flatObjectIds_.clear();
     flatSlotIndices_.clear();
     compactFloatMode_ = false;
+    pcaEnabled_ = false;
+    useBallPruning_ = false;
+    pcaHeadDim_ = 0;
+    pcaTailDim_ = 0;
+    pcaMean_.clear();
+    pcaBasis_.clear();
+    pcaBasisFloat_.clear();
+    flatHeadFloat_.clear();
+    flatTailFloat_.clear();
+    flatCenterDistFloat_.clear();
+    mmapTailRegion_.reset();
     epsScale_ = (8.0 + 2.0) * std::numeric_limits<double>::epsilon();
 
     if (n == 0) {
@@ -492,10 +717,96 @@ const float* MGrid::flatFloatDataPtr() const noexcept {
     return flatFeaturesFloat_.data();
 }
 
+const float* MGrid::flatTailFloatDataPtr() const noexcept {
+    if (mmapTailRegion_ != nullptr) {
+        return mmapTailRegion_->data;
+    }
+    return flatTailFloat_.data();
+}
+
+std::vector<double> MGrid::rotateQueryDouble(const std::vector<double>& query) const {
+    if (!pcaEnabled_ || pcaBasis_.empty()) {
+        return query;
+    }
+    if (query.size() != dim_) {
+        throw std::invalid_argument("Query dimension mismatch in rotateQueryDouble");
+    }
+    std::vector<double> centered(dim_, 0.0);
+    if (pcaMean_.size() == dim_) {
+        for (std::size_t c = 0; c < dim_; ++c) {
+            centered[c] = query[c] - pcaMean_[c];
+        }
+    } else {
+        centered = query;
+    }
+    const double* qPtr = centered.data();
+    std::vector<double> out(dim_, 0.0);
+    for (std::size_t r = 0; r < dim_; ++r) {
+        const double* row = &pcaBasis_[r * dim_];
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        std::size_t c = 0;
+        const std::size_t lim = dim_ & ~static_cast<std::size_t>(3);
+        for (; c < lim; c += 4) {
+            s0 += row[c] * qPtr[c];
+            s1 += row[c + 1] * qPtr[c + 1];
+            s2 += row[c + 2] * qPtr[c + 2];
+            s3 += row[c + 3] * qPtr[c + 3];
+        }
+        double tail = 0.0;
+        for (; c < dim_; ++c) {
+            tail += row[c] * qPtr[c];
+        }
+        out[r] = ((s0 + s1) + (s2 + s3)) + tail;
+    }
+    return out;
+}
+
+std::vector<float> MGrid::rotateQueryFloat(const std::vector<double>& query) const {
+    const std::vector<double> rotD = rotateQueryDouble(query);
+    std::vector<float> out(rotD.size());
+    for (std::size_t i = 0; i < rotD.size(); ++i) {
+        out[i] = static_cast<float>(rotD[i]);
+    }
+    return out;
+}
+
+double MGrid::computeExactDistanceRotatedDouble(const std::vector<double>& rotatedQuery,
+                                                std::size_t flatIdx) const {
+    if (flatIdx >= activeCount_) {
+        throw std::out_of_range("flatIdx out of range in computeExactDistanceRotatedDouble");
+    }
+    if (!pcaEnabled_) {
+        return computeDistanceToFlatObject(rotatedQuery, flatIdx);
+    }
+    if (rotatedQuery.size() != dim_) {
+        throw std::invalid_argument("Rotated query dimension mismatch");
+    }
+    double sumSq = 0.0;
+    if (pcaHeadDim_ > 0) {
+        const float* hPtr = flatHeadFloat_.data() + flatIdx * pcaHeadDim_;
+        for (std::size_t d = 0; d < pcaHeadDim_; ++d) {
+            const double diff = rotatedQuery[d] - static_cast<double>(hPtr[d]);
+            sumSq += diff * diff;
+        }
+    }
+    if (pcaTailDim_ > 0) {
+        const float* tPtr = flatTailFloatDataPtr() + flatIdx * pcaTailDim_;
+        for (std::size_t d = 0; d < pcaTailDim_; ++d) {
+            const double diff = rotatedQuery[pcaHeadDim_ + d] - static_cast<double>(tPtr[d]);
+            sumSq += diff * diff;
+        }
+    }
+    return std::sqrt(sumSq);
+}
+
 double MGrid::computeDistanceToFlatObject(const std::vector<double>& query,
                                           std::size_t flatIdx) const {
     if (flatIdx >= activeCount_) {
         throw std::out_of_range("flatIdx out of range in computeDistanceToFlatObject");
+    }
+
+    if (pcaEnabled_) {
+        return computeExactDistanceRotatedDouble(rotateQueryDouble(query), flatIdx);
     }
 
     if (compactFloatMode_) {
@@ -647,9 +958,38 @@ MetricObject MGrid::getMetricObjectByFlatIndex(std::size_t flatIdx, double dist)
     if (compactFloatMode_) {
         std::vector<double> feats(dim_, 0.0);
         if (dim_ > 0) {
-            const float* src = flatFloatDataPtr() + flatIdx * dim_;
-            for (std::size_t d = 0; d < dim_; ++d) {
-                feats[d] = static_cast<double>(src[d]);
+            if (pcaEnabled_) {
+                // Recover exact original features via x = Q^T x'
+                std::vector<double> rot(dim_, 0.0);
+                if (pcaHeadDim_ > 0) {
+                    const float* hPtr = flatHeadFloat_.data() + flatIdx * pcaHeadDim_;
+                    for (std::size_t d = 0; d < pcaHeadDim_; ++d) {
+                        rot[d] = static_cast<double>(hPtr[d]);
+                    }
+                }
+                if (pcaTailDim_ > 0) {
+                    const float* tPtr = flatTailFloatDataPtr() + flatIdx * pcaTailDim_;
+                    for (std::size_t d = 0; d < pcaTailDim_; ++d) {
+                        rot[pcaHeadDim_ + d] = static_cast<double>(tPtr[d]);
+                    }
+                }
+                for (std::size_t r = 0; r < dim_; ++r) {
+                    const double xr = rot[r];
+                    const double* qRow = &pcaBasis_[r * dim_];
+                    for (std::size_t c = 0; c < dim_; ++c) {
+                        feats[c] += qRow[c] * xr;
+                    }
+                }
+                if (pcaMean_.size() == dim_) {
+                    for (std::size_t c = 0; c < dim_; ++c) {
+                        feats[c] += pcaMean_[c];
+                    }
+                }
+            } else {
+                const float* src = flatFloatDataPtr() + flatIdx * dim_;
+                for (std::size_t d = 0; d < dim_; ++d) {
+                    feats[d] = static_cast<double>(src[d]);
+                }
             }
         }
         return MetricObject(flatObjectIds_[flatIdx], std::move(feats), dist);
@@ -1491,6 +1831,12 @@ std::size_t MGrid::estimatedMemoryBytes() const noexcept {
 
     bytes += flatFeatures_.capacity() * sizeof(double);
     bytes += flatFeaturesFloat_.capacity() * sizeof(float);
+    bytes += pcaMean_.capacity() * sizeof(double);
+    bytes += pcaBasis_.capacity() * sizeof(double);
+    bytes += pcaBasisFloat_.capacity() * sizeof(float);
+    bytes += flatHeadFloat_.capacity() * sizeof(float);
+    bytes += flatTailFloat_.capacity() * sizeof(float);
+    bytes += flatCenterDistFloat_.capacity() * sizeof(float);
     bytes += idToFlatIdx_.capacity() * sizeof(int);
     bytes += flatPivotDists_.capacity() * sizeof(double);
     bytes += flatPivotDistsFloat_.capacity() * sizeof(float);
@@ -1508,6 +1854,7 @@ std::size_t MGrid::estimatedMemoryBytes() const noexcept {
         bytes += sizeof(c);
         bytes += c.listOfIndexes.capacity() * sizeof(int);
         bytes += c.mean.capacity() * sizeof(double);
+        bytes += c.meanFloat.capacity() * sizeof(float);
         bytes += c.gridMean.capacity() * sizeof(double);
         bytes += c.centroid.capacity() * sizeof(double);
         bytes += c.ringBoundsFlat.capacity() * sizeof(std::pair<int, int>);
@@ -1632,7 +1979,10 @@ MGrid MGrid::buildFromFlatFloat(
     bool usePseudoGrid,
     const std::string& mmapLevel3Path,
     int kMeansMaxIters,
-    std::uint64_t seed) {
+    std::uint64_t seed,
+    bool enablePcaEarlyExit,
+    bool enableBallPruning,
+    std::size_t pcaHeadDim) {
     if (metricType == MetricType::CUSTOM) {
         throw std::invalid_argument("buildFromFlatFloat only supports MetricType::L2 or MetricType::L1");
     }
@@ -1665,6 +2015,30 @@ MGrid MGrid::buildFromFlatFloat(
 
     const std::size_t buildThreads =
         std::max<std::size_t>(1u, std::thread::hardware_concurrency());
+
+    // Step 0: Optional exact centered orthogonal PCA basis Q (Q^T Q = I) for L2 Split-Head early exit
+    const bool ballMode = (enableBallPruning && metricType == MetricType::L2 && dim > 0);
+    if (enablePcaEarlyExit && metricType == MetricType::L2 && dim >= 16u && count >= 2u) {
+        if (computePcaOrthogonalBasis(data, count, dim, seed, grid.pcaMean_, grid.pcaBasis_)) {
+            grid.pcaEnabled_ = true;
+            grid.pcaBasisFloat_.resize(dim * dim);
+            for (std::size_t i = 0; i < dim * dim; ++i) {
+                grid.pcaBasisFloat_[i] = static_cast<float>(grid.pcaBasis_[i]);
+            }
+            std::size_t clampedHead = std::clamp<std::size_t>(pcaHeadDim, 8u, dim);
+            clampedHead = std::max<std::size_t>(8u, (clampedHead / 8u) * 8u);
+            if (clampedHead > dim) {
+                clampedHead = dim;
+            }
+            grid.pcaHeadDim_ = clampedHead;
+            grid.pcaTailDim_ = dim - clampedHead;
+        }
+    }
+    if (grid.pcaEnabled_ || ballMode) {
+        grid.epsScale_ =
+            (32.0 + 8.0 * std::sqrt(static_cast<double>(std::max<std::size_t>(1, dim)))) *
+            static_cast<double>(std::numeric_limits<float>::epsilon());
+    }
     auto fastFloatDist = [dim, metricType](const float* a, const float* b) noexcept -> float {
         if (metricType == MetricType::L1) {
             return computeL1FloatRaw(a, b, dim);
@@ -1855,24 +2229,128 @@ MGrid MGrid::buildFromFlatFloat(
     std::vector<std::pair<int, float>>().swap(distList);
     grid.syncPivotObjects();
 
-    // Step 3: Parallel flat float32 K-means in k-D pseudo-grid space (default) or raw D-D float space
-    const std::size_t clusterDim = usePseudoGrid ? static_cast<std::size_t>(k) : dim;
+    // Step 3: Parallel flat float32 K-means
+    // - When ballMode && pcaEnabled_: cluster in tight top-headDim PCA space (fast sampled train + full assign)
+    // - When ballMode && !pcaEnabled_: cluster in raw D-D Euclidean space
+    // - Otherwise: cluster in k-D pseudo-grid space (default) or raw D-D space
+    std::size_t clusterDim = 0;
     std::vector<float> gridCoordsFloat;
-    if (usePseudoGrid) {
+    std::vector<float> rotatedHeadForKm;
+    const float* clusterDataPtr = nullptr;
+
+    if (ballMode && grid.pcaEnabled_) {
+        clusterDim = grid.pcaHeadDim_;
+        rotatedHeadForKm.resize(count * clusterDim);
+        const std::size_t nThreads = (count >= 4096u) ? std::min(buildThreads, count) : 1u;
+        std::vector<std::thread> workers;
+        workers.reserve(nThreads);
+        for (std::size_t t = 0; t < nThreads; ++t) {
+            const std::size_t begin = (count * t) / nThreads;
+            const std::size_t end = (count * (t + 1)) / nThreads;
+            workers.emplace_back([&, begin, end]() {
+                std::vector<double> scratch(dim, 0.0);
+                for (std::size_t i = begin; i < end; ++i) {
+                    rotateRowCenteredDoubleToFloat(
+                        data + i * dim,
+                        grid.pcaMean_.data(),
+                        grid.pcaBasis_.data(),
+                        dim,
+                        clusterDim,
+                        scratch,
+                        &rotatedHeadForKm[i * clusterDim]);
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        clusterDataPtr = rotatedHeadForKm.data();
+    } else if (ballMode) {
+        clusterDim = dim;
+        clusterDataPtr = data;
+    } else if (usePseudoGrid) {
+        clusterDim = static_cast<std::size_t>(k);
         gridCoordsFloat.resize(count * clusterDim);
         for (std::size_t i = 0; i < count * clusterDim; ++i) {
             gridCoordsFloat[i] = static_cast<float>(rawRingIds[i]);
         }
+        clusterDataPtr = gridCoordsFloat.data();
+    } else {
+        clusterDim = dim;
+        clusterDataPtr = data;
     }
-    const float* clusterDataPtr = usePseudoGrid ? gridCoordsFloat.data() : data;
+
+    // For large datasets in ballMode, train centroids on a uniform sample (like FAISS IVF) then assign all N
+    const std::size_t trainLimit =
+        std::max<std::size_t>(65536u, static_cast<std::size_t>(effClusters) * 256u);
+    const bool useSampledTrain = (ballMode && count > trainLimit);
+    std::vector<float> trainBuf;
+    std::size_t trainCount = count;
+    const float* trainPtr = clusterDataPtr;
+    if (useSampledTrain) {
+        trainCount = trainLimit;
+        trainBuf.resize(trainCount * clusterDim);
+        std::unordered_map<std::size_t, std::size_t> swapped;
+        swapped.reserve(trainCount * 2);
+        for (std::size_t i = 0; i < trainCount; ++i) {
+            std::uniform_int_distribution<std::size_t> dist(i, count - 1);
+            const std::size_t j = dist(rng);
+            const std::size_t valI = swapped.count(i) ? swapped[i] : i;
+            const std::size_t valJ = swapped.count(j) ? swapped[j] : j;
+            swapped[j] = valI;
+            const float* src = clusterDataPtr + valJ * clusterDim;
+            std::copy(src, src + clusterDim, &trainBuf[i * clusterDim]);
+        }
+        trainPtr = trainBuf.data();
+    }
 
     std::vector<float> centroids(static_cast<std::size_t>(effClusters) * clusterDim, 0.0f);
-    // Without-replacement initial centroid sampling
-    {
+    if (ballMode && effClusters > 1) {
+        // Fast K-means++ seeding on a bounded subset of trainPtr for tight covering radii
+        const std::size_t seedPool = std::min<std::size_t>(
+            trainCount, std::max<std::size_t>(4096u, static_cast<std::size_t>(effClusters) * 16u));
+        std::vector<float> minDistSq(seedPool, std::numeric_limits<float>::max());
+        std::uniform_int_distribution<std::size_t> firstDist(0, seedPool - 1);
+        std::size_t chosen = firstDist(rng);
+        std::copy(trainPtr + chosen * clusterDim,
+                  trainPtr + (chosen + 1) * clusterDim,
+                  centroids.data());
+        for (int c = 1; c < effClusters; ++c) {
+            const float* prevCent = &centroids[static_cast<std::size_t>(c - 1) * clusterDim];
+            double totalWeight = 0.0;
+            for (std::size_t i = 0; i < seedPool; ++i) {
+                const float dSq = computeL2SquaredFloatRaw(
+                    trainPtr + i * clusterDim, prevCent, clusterDim);
+                if (dSq < minDistSq[i]) {
+                    minDistSq[i] = dSq;
+                }
+                totalWeight += static_cast<double>(minDistSq[i]);
+            }
+            if (totalWeight <= 0.0 || !std::isfinite(totalWeight)) {
+                chosen = static_cast<std::size_t>(c) % seedPool;
+            } else {
+                std::uniform_real_distribution<double> pickDist(0.0, totalWeight);
+                const double target = pickDist(rng);
+                double acc = 0.0;
+                chosen = seedPool - 1;
+                for (std::size_t i = 0; i < seedPool; ++i) {
+                    acc += static_cast<double>(minDistSq[i]);
+                    if (acc >= target) {
+                        chosen = i;
+                        break;
+                    }
+                }
+            }
+            std::copy(trainPtr + chosen * clusterDim,
+                      trainPtr + (chosen + 1) * clusterDim,
+                      &centroids[static_cast<std::size_t>(c) * clusterDim]);
+        }
+    } else {
+        // Without-replacement initial centroid sampling
         std::unordered_map<std::size_t, std::size_t> swapped;
         swapped.reserve(static_cast<std::size_t>(effClusters) * 2);
         for (int c = 0; c < effClusters; ++c) {
-            std::uniform_int_distribution<std::size_t> dist(static_cast<std::size_t>(c), count - 1);
+            std::uniform_int_distribution<std::size_t> dist(static_cast<std::size_t>(c), trainCount - 1);
             const std::size_t j = dist(rng);
             const std::size_t idxC = static_cast<std::size_t>(c);
             const std::size_t valC = swapped.count(idxC) ? swapped[idxC] : idxC;
@@ -1880,13 +2358,13 @@ MGrid MGrid::buildFromFlatFloat(
             swapped[j] = valC;
 
             float* dst = &centroids[static_cast<std::size_t>(c) * clusterDim];
-            const float* src = clusterDataPtr + valJ * clusterDim;
+            const float* src = trainPtr + valJ * clusterDim;
             std::copy(src, src + clusterDim, dst);
         }
     }
 
-    std::vector<int> assignments(count, -1);
-    const std::size_t kmThreads = (count >= 4096u) ? std::min(buildThreads, count) : 1u;
+    std::vector<int> trainAssignments(trainCount, -1);
+    const std::size_t kmThreads = (trainCount >= 4096u) ? std::min(buildThreads, trainCount) : 1u;
     std::vector<std::vector<double>> threadSums(
         kmThreads, std::vector<double>(static_cast<std::size_t>(effClusters) * clusterDim, 0.0));
     std::vector<std::vector<std::size_t>> threadCounts(
@@ -1897,14 +2375,14 @@ MGrid MGrid::buildFromFlatFloat(
 
     std::vector<double> sums(static_cast<std::size_t>(effClusters) * clusterDim, 0.0);
     std::vector<std::size_t> counts(static_cast<std::size_t>(effClusters), 0u);
-    const int maxIters = std::max(1, kMeansMaxIters);
+    const int maxIters = ballMode ? std::min(std::max(1, kMeansMaxIters), 20) : std::max(1, kMeansMaxIters);
 
     for (int iter = 0; iter < maxIters; ++iter) {
         std::vector<std::thread> workers;
         workers.reserve(kmThreads);
         for (std::size_t t = 0; t < kmThreads; ++t) {
-            const std::size_t begin = (count * t) / kmThreads;
-            const std::size_t end = (count * (t + 1)) / kmThreads;
+            const std::size_t begin = (trainCount * t) / kmThreads;
+            const std::size_t end = (trainCount * (t + 1)) / kmThreads;
             workers.emplace_back([&, t, begin, end]() {
                 auto& lSums = threadSums[t];
                 auto& lCounts = threadCounts[t];
@@ -1915,7 +2393,7 @@ MGrid MGrid::buildFromFlatFloat(
                 float lFarDistSq = -1.0f;
 
                 for (std::size_t i = begin; i < end; ++i) {
-                    const float* objVec = clusterDataPtr + i * clusterDim;
+                    const float* objVec = trainPtr + i * clusterDim;
                     int bestC = 0;
                     float bestDistSq = std::numeric_limits<float>::max();
                     for (int c = 0; c < effClusters; ++c) {
@@ -1935,8 +2413,8 @@ MGrid MGrid::buildFromFlatFloat(
                         lFarDistSq = bestDistSq;
                         lFarObj = i;
                     }
-                    if (assignments[i] != bestC) {
-                        assignments[i] = bestC;
+                    if (trainAssignments[i] != bestC) {
+                        trainAssignments[i] = bestC;
                         ++lChanged;
                     }
                     ++lCounts[static_cast<std::size_t>(bestC)];
@@ -1980,17 +2458,53 @@ MGrid MGrid::buildFromFlatFloat(
                     cent[d] = static_cast<float>(acc[d] * inv);
                 }
             } else {
-                const float* src = clusterDataPtr + farthestObj * clusterDim;
+                const float* src = trainPtr + farthestObj * clusterDim;
                 std::copy(src, src + clusterDim, cent);
-                farthestObj = (farthestObj + 1) % count;
+                farthestObj = (farthestObj + 1) % trainCount;
             }
         }
 
-        if (changed == 0 || (iter >= 5 && changed * 10000u < count)) {
+        if (changed == 0 || (iter >= 5 && changed * 10000u < trainCount)) {
             break;
         }
     }
+
+    std::vector<int> assignments;
+    if (useSampledTrain) {
+        std::vector<float>().swap(trainBuf);
+        std::vector<int>().swap(trainAssignments);
+        assignments.resize(count, 0);
+        const std::size_t assignThreads = (count >= 4096u) ? std::min(buildThreads, count) : 1u;
+        std::vector<std::thread> workers;
+        workers.reserve(assignThreads);
+        for (std::size_t t = 0; t < assignThreads; ++t) {
+            const std::size_t begin = (count * t) / assignThreads;
+            const std::size_t end = (count * (t + 1)) / assignThreads;
+            workers.emplace_back([&, begin, end]() {
+                for (std::size_t i = begin; i < end; ++i) {
+                    const float* objVec = clusterDataPtr + i * clusterDim;
+                    int bestC = 0;
+                    float bestDistSq = std::numeric_limits<float>::max();
+                    for (int c = 0; c < effClusters; ++c) {
+                        const float dSq = computeL2SquaredFloatRaw(
+                            objVec, &centroids[static_cast<std::size_t>(c) * clusterDim], clusterDim);
+                        if (dSq < bestDistSq) {
+                            bestDistSq = dSq;
+                            bestC = c;
+                        }
+                    }
+                    assignments[i] = bestC;
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+    } else {
+        assignments = std::move(trainAssignments);
+    }
     std::vector<float>().swap(gridCoordsFloat);
+    std::vector<float>().swap(rotatedHeadForKm);
 
     // Step 4: Counting-sort objects into cluster-contiguous flat order
     std::vector<std::size_t> clusterOffsets(static_cast<std::size_t>(effClusters + 1), 0u);
@@ -2004,48 +2518,141 @@ MGrid MGrid::buildFromFlatFloat(
 
     std::vector<std::size_t> writeCursor(clusterOffsets.begin(), clusterOffsets.end() - 1);
     grid.flatObjectIds_.resize(count);
-    grid.idToFlatIdx_.resize(count, -1);
     for (std::size_t i = 0; i < count; ++i) {
         const std::size_t c = static_cast<std::size_t>(assignments[i]);
         const std::size_t flatPos = writeCursor[c]++;
         grid.flatObjectIds_[flatPos] = static_cast<int>(i);
-        grid.idToFlatIdx_[i] = static_cast<int>(flatPos);
     }
     std::vector<int>().swap(assignments);
 
-    // Step 5: Populate Level-2 cluster metadata + compact float32 flatPivotDistsFloat_
-    grid.clusters.clear();
-    grid.clusters.reserve(static_cast<std::size_t>(effClusters));
-    grid.flatPivotDists_.clear();
-    grid.flatPivotDistsFloat_.resize(count * static_cast<std::size_t>(k));
-
+    struct ClusterSpan {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+    };
+    std::vector<ClusterSpan> spans;
+    spans.reserve(static_cast<std::size_t>(effClusters));
     for (int c = 0; c < effClusters; ++c) {
         const std::size_t begin = clusterOffsets[static_cast<std::size_t>(c)];
         const std::size_t end = clusterOffsets[static_cast<std::size_t>(c + 1)];
-        if (begin == end) {
-            continue;
+        if (begin < end) {
+            spans.push_back(ClusterSpan{begin, end});
         }
+    }
+
+    // Step 5 & Step 6: Cluster-parallel PCA rotation, exact ball/annulus sorting,
+    // Level-2 metadata, and compact float32 (RAM or POSIX mmap) Level-3 packing.
+    const std::size_t numClustersBuilt = spans.size();
+    grid.clusters.resize(numClustersBuilt);
+    grid.flatPivotDists_.clear();
+    grid.flatPivotDistsFloat_.resize(count * static_cast<std::size_t>(k));
+    grid.useBallPruning_ = ballMode;
+    if (grid.useBallPruning_) {
+        grid.flatCenterDistFloat_.resize(count, 0.0f);
+    }
+
+    const bool writeMMapFile =
+        !mmapLevel3Path.empty() && (!grid.pcaEnabled_ || grid.pcaTailDim_ > 0u);
+    if (grid.pcaEnabled_) {
+        grid.flatHeadFloat_.resize(count * grid.pcaHeadDim_);
+        if (!writeMMapFile && grid.pcaTailDim_ > 0u) {
+            grid.flatTailFloat_.resize(count * grid.pcaTailDim_);
+        }
+    } else if (!writeMMapFile) {
+        grid.flatFeaturesFloat_.resize(count * dim);
+    }
+
+    auto processCluster = [&](std::size_t ci, std::vector<float>* diskOutBuf) {
+        const std::size_t begin = spans[ci].begin;
+        const std::size_t end = spans[ci].end;
+        const std::size_t cnt = end - begin;
+
+        std::vector<int> origIds(cnt);
+        for (std::size_t j = 0; j < cnt; ++j) {
+            origIds[j] = grid.flatObjectIds_[begin + j];
+        }
+
+        std::vector<float> rotBuf;
+        if (grid.pcaEnabled_) {
+            rotBuf.resize(cnt * dim);
+            std::vector<double> scratch(dim, 0.0);
+            for (std::size_t j = 0; j < cnt; ++j) {
+                const std::size_t origId = static_cast<std::size_t>(origIds[j]);
+                rotateRowCenteredDoubleToFloat(
+                    data + origId * dim,
+                    grid.pcaMean_.data(),
+                    grid.pcaBasis_.data(),
+                    dim,
+                    dim,
+                    scratch,
+                    &rotBuf[j * dim]);
+            }
+        }
+        auto rowPtr = [&](std::size_t j) noexcept -> const float* {
+            return grid.pcaEnabled_
+                ? (&rotBuf[j * dim])
+                : (data + static_cast<std::size_t>(origIds[j]) * dim);
+        };
 
         Cluster cluster;
         cluster.flatOffset = begin;
-        cluster.flatCount = end - begin;
-        cluster.isPseudoGridClustered = usePseudoGrid;
+        cluster.flatCount = cnt;
+        cluster.isPseudoGridClustered = (usePseudoGrid && !grid.useBallPruning_);
         cluster.isPruned = false;
         cluster.gridMean.assign(static_cast<std::size_t>(k), 0.0);
-        if (!usePseudoGrid) {
-            cluster.mean.assign(dim, 0.0);
-        }
         cluster.ringBoundsFlat.assign(static_cast<std::size_t>(k), {effRings, 1});
         cluster.distBoundsFlat.assign(
             static_cast<std::size_t>(k),
             {std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()});
 
-        for (std::size_t flatPos = begin; flatPos < end; ++flatPos) {
-            const std::size_t origId = static_cast<std::size_t>(grid.flatObjectIds_[flatPos]);
+        const double invCnt = 1.0 / static_cast<double>(cnt);
+        if (grid.useBallPruning_ || !usePseudoGrid) {
+            cluster.mean.assign(dim, 0.0);
+            for (std::size_t j = 0; j < cnt; ++j) {
+                const float* r = rowPtr(j);
+                for (std::size_t d = 0; d < dim; ++d) {
+                    cluster.mean[d] += static_cast<double>(r[d]);
+                }
+            }
+            for (std::size_t d = 0; d < dim; ++d) {
+                cluster.mean[d] *= invCnt;
+            }
+            if (grid.useBallPruning_) {
+                cluster.meanFloat.resize(dim);
+                for (std::size_t d = 0; d < dim; ++d) {
+                    cluster.meanFloat[d] = static_cast<float>(cluster.mean[d]);
+                }
+            }
+        }
+
+        std::vector<std::size_t> perm(cnt);
+        std::iota(perm.begin(), perm.end(), static_cast<std::size_t>(0));
+        if (grid.useBallPruning_) {
+            std::vector<double> centerDists(cnt, 0.0);
+            for (std::size_t j = 0; j < cnt; ++j) {
+                centerDists[j] = computeL2DistanceFloatRaw(rowPtr(j), cluster.meanFloat.data(), dim);
+            }
+            std::sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
+                if (centerDists[a] != centerDists[b]) {
+                    return centerDists[a] < centerDists[b];
+                }
+                return origIds[a] < origIds[b];
+            });
+            cluster.minCenterDist = centerDists[perm.front()];
+            cluster.coveringRadius = centerDists[perm.back()];
+            for (std::size_t pos = 0; pos < cnt; ++pos) {
+                grid.flatCenterDistFloat_[begin + pos] = static_cast<float>(centerDists[perm[pos]]);
+            }
+        }
+
+        for (std::size_t pos = 0; pos < cnt; ++pos) {
+            const std::size_t localIdx = perm[pos];
+            const std::size_t flatPos = begin + pos;
+            const std::size_t origId = static_cast<std::size_t>(origIds[localIdx]);
+            grid.flatObjectIds_[flatPos] = static_cast<int>(origId);
+
             const float* srcPiv = &rawPivotDists[origId * static_cast<std::size_t>(k)];
             const int* srcRings = &rawRingIds[origId * static_cast<std::size_t>(k)];
             float* dstPiv = &grid.flatPivotDistsFloat_[flatPos * static_cast<std::size_t>(k)];
-
             for (int p = 0; p < k; ++p) {
                 const std::size_t pu = static_cast<std::size_t>(p);
                 const float fVal = srcPiv[pu];
@@ -2068,71 +2675,158 @@ MGrid MGrid::buildFromFlatFloat(
                 }
             }
 
-            if (!usePseudoGrid) {
-                const float* srcFeat = data + origId * dim;
-                for (std::size_t d = 0; d < dim; ++d) {
-                    cluster.mean[d] += static_cast<double>(srcFeat[d]);
+            const float* srcRow = rowPtr(localIdx);
+            if (grid.pcaEnabled_) {
+                std::copy(srcRow,
+                          srcRow + grid.pcaHeadDim_,
+                          &grid.flatHeadFloat_[flatPos * grid.pcaHeadDim_]);
+                if (grid.pcaTailDim_ > 0u) {
+                    if (diskOutBuf == nullptr) {
+                        std::copy(srcRow + grid.pcaHeadDim_,
+                                  srcRow + dim,
+                                  &grid.flatTailFloat_[flatPos * grid.pcaTailDim_]);
+                    } else {
+                        std::copy(srcRow + grid.pcaHeadDim_,
+                                  srcRow + dim,
+                                  &(*diskOutBuf)[pos * grid.pcaTailDim_]);
+                    }
+                }
+            } else {
+                if (diskOutBuf == nullptr) {
+                    std::copy(srcRow, srcRow + dim, &grid.flatFeaturesFloat_[flatPos * dim]);
+                } else {
+                    std::copy(srcRow, srcRow + dim, &(*diskOutBuf)[pos * dim]);
                 }
             }
         }
 
-        const double invCnt = 1.0 / static_cast<double>(cluster.flatCount);
         for (int p = 0; p < k; ++p) {
             const std::size_t pu = static_cast<std::size_t>(p);
             cluster.gridMean[pu] *= invCnt;
             cluster.pivotToRingResidingOfCluster[p] = cluster.ringBoundsFlat[pu];
             cluster.pivotDistanceBounds[p] = cluster.distBoundsFlat[pu];
         }
-        if (!usePseudoGrid) {
-            for (std::size_t d = 0; d < dim; ++d) {
-                cluster.mean[d] *= invCnt;
-            }
+        if (grid.useBallPruning_ || !usePseudoGrid) {
             cluster.centroid = cluster.mean;
         } else {
             cluster.centroid = cluster.gridMean;
         }
 
-        grid.clusters.push_back(std::move(cluster));
-    }
+        grid.clusters[ci] = std::move(cluster);
+    };
 
-    // Release temporary raw pivot & ring arrays before packing Level-3 features
-    std::vector<float>().swap(rawPivotDists);
-    std::vector<int>().swap(rawRingIds);
-
-    // Step 6: Pack Level-3 cluster-contiguous float32 storage (RAM or POSIX mmap on disk)
-    const std::size_t totalFloats = count * dim;
-    if (mmapLevel3Path.empty()) {
-        grid.flatFeaturesFloat_.resize(totalFloats);
-        for (std::size_t flatPos = 0; flatPos < count; ++flatPos) {
-            const std::size_t origId = static_cast<std::size_t>(grid.flatObjectIds_[flatPos]);
-            const float* src = data + origId * dim;
-            float* dst = &grid.flatFeaturesFloat_[flatPos * dim];
-            std::copy(src, src + dim, dst);
+    if (!writeMMapFile) {
+        const std::size_t nThreads =
+            (count >= 2048u && numClustersBuilt > 1u)
+                ? std::min(buildThreads, numClustersBuilt)
+                : 1u;
+        if (nThreads <= 1u) {
+            for (std::size_t ci = 0; ci < numClustersBuilt; ++ci) {
+                processCluster(ci, nullptr);
+            }
+        } else {
+            std::atomic<std::size_t> nextCi{0};
+            std::vector<std::thread> workers;
+            workers.reserve(nThreads);
+            for (std::size_t t = 0; t < nThreads; ++t) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        const std::size_t ci = nextCi.fetch_add(1, std::memory_order_relaxed);
+                        if (ci >= numClustersBuilt) {
+                            break;
+                        }
+                        processCluster(ci, nullptr);
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
         }
     } else {
         std::ofstream out(mmapLevel3Path, std::ios::binary | std::ios::trunc);
         if (!out) {
             throw std::runtime_error("Failed to create mmap Level-3 file: " + mmapLevel3Path);
         }
-        constexpr std::size_t kRowsPerFlush = 4096u;
-        std::vector<float> buf(std::min(count, kRowsPerFlush) * dim);
-        std::size_t bufferedRows = 0;
-        for (std::size_t flatPos = 0; flatPos < count; ++flatPos) {
-            const std::size_t origId = static_cast<std::size_t>(grid.flatObjectIds_[flatPos]);
-            const float* src = data + origId * dim;
-            std::copy(src, src + dim, &buf[bufferedRows * dim]);
-            ++bufferedRows;
-            if (bufferedRows == kRowsPerFlush || flatPos + 1 == count) {
-                out.write(reinterpret_cast<const char*>(buf.data()),
-                          static_cast<std::streamsize>(bufferedRows * dim * sizeof(float)));
-                bufferedRows = 0;
+        const std::size_t diskStride = grid.pcaEnabled_ ? grid.pcaTailDim_ : dim;
+        std::size_t ciStart = 0;
+        while (ciStart < numClustersBuilt) {
+            std::size_t ciEnd = ciStart;
+            std::size_t batchRows = 0;
+            while (ciEnd < numClustersBuilt) {
+                const std::size_t cRows = spans[ciEnd].end - spans[ciEnd].begin;
+                if (ciEnd > ciStart && batchRows + cRows > 32768u) {
+                    break;
+                }
+                batchRows += cRows;
+                ++ciEnd;
+                if (batchRows >= 32768u) {
+                    break;
+                }
             }
+            const std::size_t batchCount = ciEnd - ciStart;
+            std::vector<std::vector<float>> batchDiskBufs(batchCount);
+            for (std::size_t b = 0; b < batchCount; ++b) {
+                const std::size_t cRows = spans[ciStart + b].end - spans[ciStart + b].begin;
+                batchDiskBufs[b].resize(cRows * diskStride);
+            }
+
+            const std::size_t nThreads = std::min(buildThreads, batchCount);
+            if (nThreads <= 1u) {
+                for (std::size_t b = 0; b < batchCount; ++b) {
+                    processCluster(ciStart + b, &batchDiskBufs[b]);
+                }
+            } else {
+                std::atomic<std::size_t> nextB{0};
+                std::vector<std::thread> workers;
+                workers.reserve(nThreads);
+                for (std::size_t t = 0; t < nThreads; ++t) {
+                    workers.emplace_back([&]() {
+                        while (true) {
+                            const std::size_t b = nextB.fetch_add(1, std::memory_order_relaxed);
+                            if (b >= batchCount) {
+                                break;
+                            }
+                            processCluster(ciStart + b, &batchDiskBufs[b]);
+                        }
+                    });
+                }
+                for (auto& w : workers) {
+                    w.join();
+                }
+            }
+
+            for (std::size_t b = 0; b < batchCount; ++b) {
+                if (!batchDiskBufs[b].empty()) {
+                    out.write(reinterpret_cast<const char*>(batchDiskBufs[b].data()),
+                              static_cast<std::streamsize>(batchDiskBufs[b].size() * sizeof(float)));
+                }
+            }
+            ciStart = ciEnd;
         }
         out.close();
         if (!out) {
             throw std::runtime_error("Failed while writing mmap Level-3 file: " + mmapLevel3Path);
         }
-        grid.mmapRegion_ = mapFloatFileReadOnly(mmapLevel3Path, totalFloats);
+
+        const std::size_t totalDiskFloats = count * diskStride;
+        if (grid.pcaEnabled_) {
+            grid.mmapTailRegion_ = mapFloatFileReadOnly(mmapLevel3Path, totalDiskFloats);
+        } else {
+            grid.mmapRegion_ = mapFloatFileReadOnly(mmapLevel3Path, totalDiskFloats);
+        }
+    }
+
+    // Release temporary raw pivot & ring arrays and populate O(1) id -> flatIdx lookup
+    std::vector<float>().swap(rawPivotDists);
+    std::vector<int>().swap(rawRingIds);
+
+    grid.idToFlatIdx_.assign(count, -1);
+    for (std::size_t f = 0; f < count; ++f) {
+        const int id = grid.flatObjectIds_[f];
+        if (id >= 0 && static_cast<std::size_t>(id) < count) {
+            grid.idToFlatIdx_[static_cast<std::size_t>(id)] = static_cast<int>(f);
+        }
     }
 
     return grid;

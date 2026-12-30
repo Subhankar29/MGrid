@@ -54,7 +54,21 @@ private:
     bool compactFloatMode_ = false;
     double epsScale_ = 0.0;
 
+    // Exact orthogonal PCA rotation & cache-optimal Split-Head/Tail early-exit layout (L2)
+    bool pcaEnabled_ = false;
+    bool useBallPruning_ = false;
+    std::size_t pcaHeadDim_ = 0;
+    std::size_t pcaTailDim_ = 0;
+    std::vector<double> pcaMean_;      // dim_ sample mean for centered orthogonal rotation Q(x - mu)
+    std::vector<double> pcaBasis_;     // dim_ x dim_ row-major orthogonal matrix Q (Q^T Q = I)
+    std::vector<float> pcaBasisFloat_; // float32 copy of Q
+    std::vector<float> flatHeadFloat_; // activeCount_ x pcaHeadDim_ contiguous head coords
+    std::vector<float> flatTailFloat_; // activeCount_ x pcaTailDim_ (RAM mode)
+    std::vector<float> flatCenterDistFloat_; // activeCount_ sorted-per-cluster d(x, cluster.meanFloat)
+    std::shared_ptr<MGridMMapRegion> mmapTailRegion_; // optional POSIX mmap for tail coords
+
     const float* flatFloatDataPtr() const noexcept;
+    const float* flatTailFloatDataPtr() const noexcept;
 
     int numberOfPivots = 0;
     int numberOfRings = 0;
@@ -105,13 +119,20 @@ public:
         bool usePseudoGrid = true,
         const std::string& mmapLevel3Path = "",
         int kMeansMaxIters = 25,
-        std::uint64_t seed = 42);
+        std::uint64_t seed = 42,
+        bool enablePcaEarlyExit = false,
+        bool enableBallPruning = false,
+        std::size_t pcaHeadDim = 32);
 
     // Release redundant construction/double buffers and switch Level-3 to float32 (or disk mmap)
     void compactToFloat32(const std::string& mmapLevel3Path = "");
 
     bool isCompactFloatMode() const noexcept { return compactFloatMode_; }
-    bool isMMapBacked() const noexcept { return mmapRegion_ != nullptr; }
+    bool isMMapBacked() const noexcept { return mmapRegion_ != nullptr || mmapTailRegion_ != nullptr; }
+    bool hasPcaEarlyExit() const noexcept { return pcaEnabled_; }
+    bool usesBallPruning() const noexcept { return useBallPruning_; }
+    std::size_t getPcaHeadDim() const noexcept { return pcaHeadDim_; }
+    std::size_t getPcaTailDim() const noexcept { return pcaTailDim_; }
     std::size_t estimatedMemoryBytes() const noexcept;
 
     virtual ~MGrid() = default;
@@ -139,11 +160,20 @@ public:
     // Contiguous Level-3 data & precomputed object-to-pivot distances (activeCount * k)
     const std::vector<double>& getFlatFeatures() const noexcept { return flatFeatures_; }
     const float* getFlatFeaturesFloatPtr() const noexcept { return flatFloatDataPtr(); }
+    const float* getFlatHeadFloatPtr() const noexcept { return flatHeadFloat_.data(); }
+    const float* getFlatTailFloatPtr() const noexcept { return flatTailFloatDataPtr(); }
     const std::vector<double>& getFlatPivotDistances() const noexcept { return flatPivotDists_; }
     const std::vector<float>& getFlatPivotDistancesFloat() const noexcept { return flatPivotDistsFloat_; }
+    const std::vector<float>& getFlatCenterDistancesFloat() const noexcept { return flatCenterDistFloat_; }
     const std::vector<int>& getFlatObjectIds() const noexcept { return flatObjectIds_; }
     const std::vector<int>& getFlatSlotIndices() const noexcept { return flatSlotIndices_; }
     double getPruningEpsScale() const noexcept { return epsScale_; }
+
+    // Exact orthogonal PCA query rotation & exact rotated-space distance evaluation
+    std::vector<double> rotateQueryDouble(const std::vector<double>& query) const;
+    std::vector<float> rotateQueryFloat(const std::vector<double>& query) const;
+    double computeExactDistanceRotatedDouble(const std::vector<double>& rotatedQuery,
+                                             std::size_t flatIdx) const;
 
     const std::vector<double>& getFeaturesByFlatIndex(std::size_t flatIdx) const;
     MetricObject getMetricObjectByFlatIndex(std::size_t flatIdx, double dist = 0.0) const;

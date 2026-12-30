@@ -74,17 +74,28 @@ struct FastQueryContext {
     std::size_t dim = 0;
     std::size_t kPiv = 0;
 
+    bool usePcaEarlyExit = false;
+    bool useBallPruning = false;
     bool useFastFloatL2 = false;
     bool useFastFloatL1 = false;
     bool useFastDoubleL2 = false;
 
+    std::size_t pcaHeadDim = 0;
+    std::size_t pcaTailDim = 0;
     const float* flatFloatPtr = nullptr;
+    const float* flatHeadPtr = nullptr;
+    const float* flatTailPtr = nullptr;
+    const float* flatCenterDistPtr = nullptr;
     const double* flatDoublePtr = nullptr;
     const float* flatPivFloatPtr = nullptr;
     const double* flatPivDoublePtr = nullptr;
 
+    std::vector<double> qRotDouble;
+    std::vector<float> qRotFloat;
     std::vector<float> queryFloat;
     std::vector<float> qPivFloat;
+    std::vector<double> clusterCenterDist;
+    std::size_t ballCentroidEvals = 0;
     double epsScale = 0.0;
     double maxQPiv = 1.0;
     double floatRelMargin = 1.0;
@@ -120,7 +131,24 @@ struct FastQueryContext {
             flatPivDoublePtr = pivDoubleVec.data();
         }
 
-        if (grid.isCompactFloatMode() && dim > 0 && q.size() == dim) {
+        if (grid.hasPcaEarlyExit() && dim > 0 && q.size() == dim &&
+            grid.getMetricType() == MetricType::L2) {
+            pcaHeadDim = grid.getPcaHeadDim();
+            pcaTailDim = grid.getPcaTailDim();
+            flatHeadPtr = grid.getFlatHeadFloatPtr();
+            flatTailPtr = grid.getFlatTailFloatPtr();
+            if (flatHeadPtr != nullptr) {
+                qRotDouble = grid.rotateQueryDouble(q);
+                qRotFloat.resize(dim);
+                for (std::size_t d = 0; d < dim; ++d) {
+                    qRotFloat[d] = static_cast<float>(qRotDouble[d]);
+                }
+                floatRelMargin =
+                    1.0 + static_cast<double>(dim + 64u) * 8.0 *
+                              static_cast<double>(std::numeric_limits<float>::epsilon());
+                usePcaEarlyExit = true;
+            }
+        } else if (grid.isCompactFloatMode() && dim > 0 && q.size() == dim) {
             flatFloatPtr = grid.getFlatFeaturesFloatPtr();
             if (flatFloatPtr != nullptr) {
                 queryFloat.resize(dim);
@@ -144,6 +172,120 @@ struct FastQueryContext {
                 useFastDoubleL2 = true;
             }
         }
+
+        if (grid.usesBallPruning() && dim > 0 && q.size() == dim &&
+            grid.getMetricType() == MetricType::L2) {
+            const auto& clusters = grid.getClustersRef();
+            const auto& centerVec = grid.getFlatCenterDistancesFloat();
+            if (!centerVec.empty()) {
+                flatCenterDistPtr = centerVec.data();
+            }
+            clusterCenterDist.assign(clusters.size(), std::numeric_limits<double>::infinity());
+            const double* qCenterPtr = usePcaEarlyExit ? qRotDouble.data() : q.data();
+            for (std::size_t c = 0; c < clusters.size(); ++c) {
+                const auto& cl = clusters[c];
+                if (cl.flatCount > 0 && cl.meanFloat.size() == dim) {
+                    clusterCenterDist[c] =
+                        computeL2DistanceDoubleFloatRaw(qCenterPtr, cl.meanFloat.data(), dim);
+                    ++ballCentroidEvals;
+                }
+            }
+            useBallPruning = (ballCentroidEvals > 0);
+        }
+    }
+
+    inline double ballEps(double centerDist, double bound) const noexcept {
+        const double mag = std::max({1.0, std::abs(centerDist), std::abs(bound)});
+        return epsScale * mag;
+    }
+
+    inline bool isClusterPruned(std::size_t clusterIdx,
+                                const Cluster& cluster,
+                                double bound) const noexcept {
+        if (cluster.flatCount == 0) {
+            return true;
+        }
+        if (std::isfinite(bound) && useBallPruning && clusterIdx < clusterCenterDist.size() &&
+            cluster.coveringRadius >= 0.0) {
+            const double dc = clusterCenterDist[clusterIdx];
+            const double eps = ballEps(dc, bound);
+            if ((dc - cluster.coveringRadius) > bound + eps ||
+                (cluster.minCenterDist - dc) > bound + eps) {
+                return true;
+            }
+        }
+        return mGrid.canPruneCluster(cluster, qPivDists, bound);
+    }
+
+    inline std::pair<std::size_t, std::size_t> activeClusterSlice(
+        std::size_t clusterIdx,
+        const Cluster& cluster,
+        double bound) const noexcept {
+        const std::size_t begin = cluster.flatOffset;
+        const std::size_t end = begin + cluster.flatCount;
+        if (!useBallPruning || flatCenterDistPtr == nullptr || !std::isfinite(bound) ||
+            clusterIdx >= clusterCenterDist.size() || cluster.flatCount == 0) {
+            return {begin, end};
+        }
+        const double dc = clusterCenterDist[clusterIdx];
+        const double eps = ballEps(dc, bound);
+        const double lowD = dc - bound - eps;
+        const double highD = dc + bound + eps;
+        const float* basePtr = flatCenterDistPtr + begin;
+        const float* endPtr = flatCenterDistPtr + end;
+
+        const float* loPtr = (lowD > cluster.minCenterDist && lowD > 0.0)
+            ? std::lower_bound(basePtr, endPtr, static_cast<float>(lowD))
+            : basePtr;
+        if (loPtr == endPtr) {
+            return {end, end};
+        }
+        const float* hiPtr =
+            (highD < cluster.coveringRadius &&
+             highD < static_cast<double>(std::numeric_limits<float>::max()))
+                ? std::upper_bound(loPtr, endPtr, static_cast<float>(highD))
+                : endPtr;
+        return {
+            begin + static_cast<std::size_t>(loPtr - basePtr),
+            begin + static_cast<std::size_t>(hiPtr - basePtr)
+        };
+    }
+
+    inline std::pair<std::size_t, std::size_t> tightenTileSlice(
+        std::size_t clusterIdx,
+        std::size_t tileBegin,
+        std::size_t tileEnd,
+        double bound) const noexcept {
+        if (tileBegin >= tileEnd || !useBallPruning || flatCenterDistPtr == nullptr ||
+            !std::isfinite(bound) || clusterIdx >= clusterCenterDist.size()) {
+            return {tileBegin, tileEnd};
+        }
+        const double dc = clusterCenterDist[clusterIdx];
+        const double eps = ballEps(dc, bound);
+        const double lowD = dc - bound - eps;
+        const double highD = dc + bound + eps;
+        const double tileMinR = static_cast<double>(flatCenterDistPtr[tileBegin]);
+        const double tileMaxR = static_cast<double>(flatCenterDistPtr[tileEnd - 1]);
+        if (tileMaxR < lowD || tileMinR > highD) {
+            return {tileEnd, tileEnd};
+        }
+        const float* basePtr = flatCenterDistPtr + tileBegin;
+        const float* endPtr = flatCenterDistPtr + tileEnd;
+        const float* loPtr = (lowD > tileMinR && lowD > 0.0)
+            ? std::lower_bound(basePtr, endPtr, static_cast<float>(lowD))
+            : basePtr;
+        if (loPtr == endPtr) {
+            return {tileEnd, tileEnd};
+        }
+        const float* hiPtr =
+            (highD < tileMaxR &&
+             highD < static_cast<double>(std::numeric_limits<float>::max()))
+                ? std::upper_bound(loPtr, endPtr, static_cast<float>(highD))
+                : endPtr;
+        return {
+            tileBegin + static_cast<std::size_t>(loPtr - basePtr),
+            tileBegin + static_cast<std::size_t>(hiPtr - basePtr)
+        };
     }
 
     inline float floatPivThreshold(double bound) const noexcept {
@@ -209,12 +351,55 @@ struct FastQueryContext {
         return false;
     }
 
-    // Fast exact-safe evaluation: uses pure float32 squared-L2 (no sqrt!) to reject non-contenders,
-    // then computes exact double distance only for candidates within bound.
+    // Fast exact-safe evaluation:
+    // - With PCA Split-Head/Tail: progressive early-exit (16 -> headDim -> +32 chunks in tail),
+    //   rejecting 90%+ of candidates without ever touching tail memory / mmap pages.
+    // - Otherwise: pure float32 squared-L2 (no sqrt!) to reject non-contenders.
+    // Only true contenders within bound invoke exact double distance confirmation.
     inline bool evalIfContender(std::size_t flatIdx,
                                 double bound,
                                 float boundSqFloat,
                                 double& outDist) const {
+        if (usePcaEarlyExit) {
+            const float* qPtr = qRotFloat.data();
+            const float* hPtr = flatHeadPtr + flatIdx * pcaHeadDim;
+            float dSq = 0.0f;
+            if (pcaHeadDim >= 32u) {
+                dSq = computeL2SquaredFloatRaw(qPtr, hPtr, 16u);
+                if (dSq > boundSqFloat) {
+                    return false;
+                }
+                dSq += computeL2SquaredFloatRaw(qPtr + 16u, hPtr + 16u, pcaHeadDim - 16u);
+                if (dSq > boundSqFloat) {
+                    return false;
+                }
+            } else {
+                dSq = computeL2SquaredFloatRaw(qPtr, hPtr, pcaHeadDim);
+                if (dSq > boundSqFloat) {
+                    return false;
+                }
+            }
+            if (pcaTailDim > 0u) {
+                const float* tPtr = flatTailPtr + flatIdx * pcaTailDim;
+                const float* qTail = qPtr + pcaHeadDim;
+                std::size_t off = 0u;
+                while (off + 32u <= pcaTailDim) {
+                    dSq += computeL2SquaredFloatRaw(qTail + off, tPtr + off, 32u);
+                    if (dSq > boundSqFloat) {
+                        return false;
+                    }
+                    off += 32u;
+                }
+                if (off < pcaTailDim) {
+                    dSq += computeL2SquaredFloatRaw(qTail + off, tPtr + off, pcaTailDim - off);
+                    if (dSq > boundSqFloat) {
+                        return false;
+                    }
+                }
+            }
+            outDist = mGrid.computeExactDistanceRotatedDouble(qRotDouble, flatIdx);
+            return true;
+        }
         if (useFastFloatL2) {
             const float dSq = computeL2SquaredFloatRaw(
                 queryFloat.data(), flatFloatPtr + flatIdx * dim, dim);
@@ -374,10 +559,14 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
     const std::size_t activeCount = mGrid_.getActiveObjectCount();
     const std::size_t k = static_cast<std::size_t>(mGrid_.getNumberOfPivots());
 
-    // Step 0: Compute d(q, p_j) once, seed pivot upper-bound witness, and sort Acl by CDA.
+    // Step 0: Compute d(q, p_j) once, build query context (PCA rotation + ball center dists), and sort Acl by CDA.
     const std::vector<double> qPivDists = mGrid_.computeQueryPivotDistances(query);
     outStats.distanceEvaluations += qPivDists.size();
-    const std::vector<double> qCell = mGrid_.computeGridCell(qPivDists);
+    const FastQueryContext ctx(mGrid_, query, qPivDists);
+    outStats.distanceEvaluations += ctx.ballCentroidEvals;
+    const std::vector<double> qCell = ctx.useBallPruning
+        ? std::vector<double>{}
+        : mGrid_.computeGridCell(qPivDists);
 
     std::vector<std::pair<std::size_t, double>> cda;
     cda.reserve(clusters.size());
@@ -385,7 +574,10 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
         if (clusters[c].flatCount == 0) {
             continue;
         }
-        cda.emplace_back(c, mGrid_.computeClusterOrderDistance(clusters[c], query, qCell));
+        const double orderDist = ctx.useBallPruning
+            ? ctx.clusterCenterDist[c]
+            : mGrid_.computeClusterOrderDistance(clusters[c], query, qCell);
+        cda.emplace_back(c, orderDist);
     }
 
     if (cda.empty()) {
@@ -414,7 +606,6 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
         }
     }
 
-    const FastQueryContext ctx(mGrid_, query, qPivDists);
     const int* flatIds = mGrid_.getFlatObjectIds().data();
     const bool useParallel = shouldUseParallel(params, activeCount);
     outStats.usedParallel = useParallel;
@@ -425,14 +616,18 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
         float boundSqFloat = ctx.floatL2SqThreshold(bestDist);
 
         for (std::size_t orderIdx = 0; orderIdx < cda.size(); ++orderIdx) {
-            const Cluster& cluster = clusters[cda[orderIdx].first];
-            if (mGrid_.canPruneCluster(cluster, qPivDists, bestDist)) {
+            const std::size_t cIdx = cda[orderIdx].first;
+            const Cluster& cluster = clusters[cIdx];
+            if (ctx.isClusterPruned(cIdx, cluster, bestDist)) {
+                continue;
+            }
+            const auto [sliceBegin, sliceEnd] = ctx.activeClusterSlice(cIdx, cluster, bestDist);
+            if (sliceBegin >= sliceEnd) {
                 continue;
             }
 
             ++outStats.clustersVisited;
-            const std::size_t endFlat = cluster.flatOffset + cluster.flatCount;
-            for (std::size_t f = cluster.flatOffset; f < endFlat; ++f) {
+            for (std::size_t f = sliceBegin; f < sliceEnd; ++f) {
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
                 }
@@ -463,10 +658,16 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
     const std::size_t numWorkers = resolveWorkerCount(params);
 
     std::size_t seedOrderIdx = cda.size();
+    std::pair<std::size_t, std::size_t> seedSlice{0u, 0u};
     for (std::size_t i = 0; i < cda.size(); ++i) {
-        if (!mGrid_.canPruneCluster(clusters[cda[i].first], qPivDists, bestDist)) {
-            seedOrderIdx = i;
-            break;
+        const std::size_t cIdx = cda[i].first;
+        if (!ctx.isClusterPruned(cIdx, clusters[cIdx], bestDist)) {
+            const auto sl = ctx.activeClusterSlice(cIdx, clusters[cIdx], bestDist);
+            if (sl.first < sl.second) {
+                seedOrderIdx = i;
+                seedSlice = sl;
+                break;
+            }
         }
     }
 
@@ -480,11 +681,10 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
 
     // Phase 1: Parallel tile scan across Acl[seedOrderIdx] to establish tight bound r_1 ~ r*
     {
-        const Cluster& seedCluster = clusters[cda[seedOrderIdx].first];
         ++outStats.clustersVisited;
-
+        const std::size_t seedCount = seedSlice.second - seedSlice.first;
         const std::size_t phase1TileSize =
-            std::max<std::size_t>(1, (seedCluster.flatCount + numWorkers - 1) / numWorkers);
+            std::max<std::size_t>(1, (seedCount + numWorkers - 1) / numWorkers);
 
         std::vector<NNWorkerSlot> slots(numWorkers);
         for (auto& s : slots) {
@@ -494,8 +694,8 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
         std::atomic<double> sharedBest{bestDist};
 
         pool_.parallelFor(
-            seedCluster.flatOffset,
-            seedCluster.flatOffset + seedCluster.flatCount,
+            seedSlice.first,
+            seedSlice.second,
             phase1TileSize,
             numWorkers,
             [&](std::size_t wIdx, std::size_t b, std::size_t e) {
@@ -556,15 +756,21 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
         }
     }
 
-    // Level-2 Metadata Prune Pass on Acl[seedOrderIdx + 1 .. end)
+    // Level-2 Metadata + Ball/Annulus Prune Pass on Acl[seedOrderIdx + 1 .. end)
     std::vector<std::size_t> survivingClusters;
+    std::vector<std::pair<std::size_t, std::size_t>> survivingSlices;
     survivingClusters.reserve(cda.size() - seedOrderIdx - 1);
+    survivingSlices.reserve(cda.size() - seedOrderIdx - 1);
     std::size_t survivingObjects = 0;
     for (std::size_t orderIdx = seedOrderIdx + 1; orderIdx < cda.size(); ++orderIdx) {
         const std::size_t cIdx = cda[orderIdx].first;
-        if (!mGrid_.canPruneCluster(clusters[cIdx], qPivDists, bestDist)) {
-            survivingClusters.push_back(cIdx);
-            survivingObjects += clusters[cIdx].flatCount;
+        if (!ctx.isClusterPruned(cIdx, clusters[cIdx], bestDist)) {
+            const auto sl = ctx.activeClusterSlice(cIdx, clusters[cIdx], bestDist);
+            if (sl.first < sl.second) {
+                survivingClusters.push_back(cIdx);
+                survivingSlices.push_back(sl);
+                survivingObjects += (sl.second - sl.first);
+            }
         }
     }
 
@@ -576,18 +782,18 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
         return {mGrid_.getMetricObjectById(bestId, bestDist)};
     }
 
-    // Phase 2: Ordered tile queue over surviving clusters with dynamic cluster & object re-pruning
+    // Phase 2: Ordered tile queue over surviving annulus slices with dynamic cluster/tile/object re-pruning
     const std::size_t phase2TileSize =
         choosePhase2TileSize(survivingObjects, numWorkers, params.forceParallel);
     std::vector<ClusterTile> tiles;
     tiles.reserve(survivingClusters.size() * 2);
     for (std::size_t sIdx = 0; sIdx < survivingClusters.size(); ++sIdx) {
         const std::size_t cIdx = survivingClusters[sIdx];
-        const Cluster& c = clusters[cIdx];
-        const std::size_t endFlat = c.flatOffset + c.flatCount;
-        for (std::size_t off = c.flatOffset; off < endFlat; off += phase2TileSize) {
+        const std::size_t sliceBegin = survivingSlices[sIdx].first;
+        const std::size_t sliceEnd = survivingSlices[sIdx].second;
+        for (std::size_t off = sliceBegin; off < sliceEnd; off += phase2TileSize) {
             tiles.push_back(ClusterTile{
-                cIdx, sIdx, off, std::min<std::size_t>(endFlat, off + phase2TileSize)});
+                cIdx, sIdx, off, std::min<std::size_t>(sliceEnd, off + phase2TileSize)});
         }
     }
 
@@ -630,7 +836,12 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                 boundSqFloat = ctx.floatL2SqThreshold(bound);
             }
 
-            if (mGrid_.canPruneCluster(clusters[tile.clusterIdx], qPivDists, bound)) {
+            if (ctx.isClusterPruned(tile.clusterIdx, clusters[tile.clusterIdx], bound)) {
+                continue;
+            }
+            const auto [scanBegin, scanEnd] =
+                ctx.tightenTileSlice(tile.clusterIdx, tile.beginFlat, tile.endFlat, bound);
+            if (scanBegin >= scanEnd) {
                 continue;
             }
 
@@ -638,8 +849,8 @@ std::vector<MetricObject> MGridQuery::executeNNSearch(const QueryParameter& para
                 clusterTouched[tile.surviveIdx].store(1, std::memory_order_relaxed);
             }
 
-            for (std::size_t f = tile.beginFlat; f < tile.endFlat; ++f) {
-                if (((f - tile.beginFlat) & 31u) == 0u) {
+            for (std::size_t f = scanBegin; f < scanEnd; ++f) {
+                if (((f - scanBegin) & 31u) == 0u) {
                     const double refreshed =
                         std::min(localDist, sharedBest.load(std::memory_order_relaxed));
                     if (refreshed < bound) {
@@ -718,7 +929,11 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
 
     const std::vector<double> qPivDists = mGrid_.computeQueryPivotDistances(query);
     outStats.distanceEvaluations += qPivDists.size();
-    const std::vector<double> qCell = mGrid_.computeGridCell(qPivDists);
+    const FastQueryContext ctx(mGrid_, query, qPivDists);
+    outStats.distanceEvaluations += ctx.ballCentroidEvals;
+    const std::vector<double> qCell = ctx.useBallPruning
+        ? std::vector<double>{}
+        : mGrid_.computeGridCell(qPivDists);
 
     std::vector<std::pair<std::size_t, double>> cda;
     cda.reserve(clusters.size());
@@ -726,7 +941,10 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
         if (clusters[c].flatCount == 0) {
             continue;
         }
-        cda.emplace_back(c, mGrid_.computeClusterOrderDistance(clusters[c], query, qCell));
+        const double orderDist = ctx.useBallPruning
+            ? ctx.clusterCenterDist[c]
+            : mGrid_.computeClusterOrderDistance(clusters[c], query, qCell);
+        cda.emplace_back(c, orderDist);
     }
 
     if (cda.empty()) {
@@ -759,7 +977,6 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
         }
     }
 
-    const FastQueryContext ctx(mGrid_, query, qPivDists);
     const int* flatIds = mGrid_.getFlatObjectIds().data();
     const bool useParallel = shouldUseParallel(params, activeCount);
     outStats.usedParallel = useParallel;
@@ -773,14 +990,18 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
         float boundSqFloat = ctx.floatL2SqThreshold(bound);
 
         for (std::size_t orderIdx = 0; orderIdx < cda.size(); ++orderIdx) {
-            const Cluster& cluster = clusters[cda[orderIdx].first];
-            if (mGrid_.canPruneCluster(cluster, qPivDists, bound)) {
+            const std::size_t cIdx = cda[orderIdx].first;
+            const Cluster& cluster = clusters[cIdx];
+            if (ctx.isClusterPruned(cIdx, cluster, bound)) {
+                continue;
+            }
+            const auto [sliceBegin, sliceEnd] = ctx.activeClusterSlice(cIdx, cluster, bound);
+            if (sliceBegin >= sliceEnd) {
                 continue;
             }
 
             ++outStats.clustersVisited;
-            const std::size_t endFlat = cluster.flatOffset + cluster.flatCount;
-            for (std::size_t f = cluster.flatOffset; f < endFlat; ++f) {
+            for (std::size_t f = sliceBegin; f < sliceEnd; ++f) {
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
                 }
@@ -817,15 +1038,21 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
     std::size_t seedCursor = 0;
 
     while (seedCursor < cda.size() && globalHeap.size() < targetK) {
-        const Cluster& seedCluster = clusters[cda[seedCursor].first];
+        const std::size_t cIdx = cda[seedCursor].first;
+        const Cluster& seedCluster = clusters[cIdx];
         ++seedCursor;
-        if (mGrid_.canPruneCluster(seedCluster, qPivDists, kthBound)) {
+        if (ctx.isClusterPruned(cIdx, seedCluster, kthBound)) {
+            continue;
+        }
+        const auto [seedBegin, seedEnd] = ctx.activeClusterSlice(cIdx, seedCluster, kthBound);
+        if (seedBegin >= seedEnd) {
             continue;
         }
 
         ++outStats.clustersVisited;
+        const std::size_t seedCount = seedEnd - seedBegin;
         const std::size_t phase1TileSize =
-            std::max<std::size_t>(1, (seedCluster.flatCount + numWorkers - 1) / numWorkers);
+            std::max<std::size_t>(1, (seedCount + numWorkers - 1) / numWorkers);
 
         std::vector<KNNWorkerSlot> slots(numWorkers);
         for (auto& s : slots) {
@@ -834,8 +1061,8 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
         std::atomic<double> sharedPhase1Bound{kthBound};
 
         pool_.parallelFor(
-            seedCluster.flatOffset,
-            seedCluster.flatOffset + seedCluster.flatCount,
+            seedBegin,
+            seedEnd,
             phase1TileSize,
             numWorkers,
             [&](std::size_t wIdx, std::size_t b, std::size_t e) {
@@ -894,16 +1121,22 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
         }
     }
 
-    // Level-2 Metadata Prune on remaining clusters using tight K-th witness bound kthBound
+    // Level-2 Metadata + Ball/Annulus Prune on remaining clusters using tight K-th witness bound kthBound
     std::vector<std::size_t> survivingClusters;
+    std::vector<std::pair<std::size_t, std::size_t>> survivingSlices;
     std::size_t survivingObjects = 0;
     if (seedCursor < cda.size()) {
         survivingClusters.reserve(cda.size() - seedCursor);
+        survivingSlices.reserve(cda.size() - seedCursor);
         for (std::size_t orderIdx = seedCursor; orderIdx < cda.size(); ++orderIdx) {
             const std::size_t cIdx = cda[orderIdx].first;
-            if (!mGrid_.canPruneCluster(clusters[cIdx], qPivDists, kthBound)) {
-                survivingClusters.push_back(cIdx);
-                survivingObjects += clusters[cIdx].flatCount;
+            if (!ctx.isClusterPruned(cIdx, clusters[cIdx], kthBound)) {
+                const auto sl = ctx.activeClusterSlice(cIdx, clusters[cIdx], kthBound);
+                if (sl.first < sl.second) {
+                    survivingClusters.push_back(cIdx);
+                    survivingSlices.push_back(sl);
+                    survivingObjects += (sl.second - sl.first);
+                }
             }
         }
     }
@@ -915,11 +1148,11 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
         tiles.reserve(survivingClusters.size() * 2);
         for (std::size_t sIdx = 0; sIdx < survivingClusters.size(); ++sIdx) {
             const std::size_t cIdx = survivingClusters[sIdx];
-            const Cluster& c = clusters[cIdx];
-            const std::size_t endFlat = c.flatOffset + c.flatCount;
-            for (std::size_t off = c.flatOffset; off < endFlat; off += phase2TileSize) {
+            const std::size_t sliceBegin = survivingSlices[sIdx].first;
+            const std::size_t sliceEnd = survivingSlices[sIdx].second;
+            for (std::size_t off = sliceBegin; off < sliceEnd; off += phase2TileSize) {
                 tiles.push_back(ClusterTile{
-                    cIdx, sIdx, off, std::min<std::size_t>(endFlat, off + phase2TileSize)});
+                    cIdx, sIdx, off, std::min<std::size_t>(sliceEnd, off + phase2TileSize)});
             }
         }
 
@@ -966,7 +1199,12 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                     boundSqFloat = ctx.floatL2SqThreshold(bound);
                 }
 
-                if (mGrid_.canPruneCluster(clusters[tile.clusterIdx], qPivDists, bound)) {
+                if (ctx.isClusterPruned(tile.clusterIdx, clusters[tile.clusterIdx], bound)) {
+                    continue;
+                }
+                const auto [scanBegin, scanEnd] =
+                    ctx.tightenTileSlice(tile.clusterIdx, tile.beginFlat, tile.endFlat, bound);
+                if (scanBegin >= scanEnd) {
                     continue;
                 }
 
@@ -974,8 +1212,8 @@ std::vector<MetricObject> MGridQuery::executeKNNSearch(const QueryParameter& par
                     clusterTouched[tile.surviveIdx].store(1, std::memory_order_relaxed);
                 }
 
-                for (std::size_t f = tile.beginFlat; f < tile.endFlat; ++f) {
-                    if (((f - tile.beginFlat) & 31u) == 0u) {
+                for (std::size_t f = scanBegin; f < scanEnd; ++f) {
+                    if (((f - scanBegin) & 31u) == 0u) {
                         double refreshed = sharedKthDist.load(std::memory_order_relaxed);
                         if (localHeap.size() == targetK) {
                             refreshed = std::min(refreshed, localHeap.front().dist);
@@ -1063,14 +1301,22 @@ std::vector<MetricObject> MGridQuery::executeRangeSearch(const QueryParameter& p
 
     const std::vector<double> qPivDists = mGrid_.computeQueryPivotDistances(query);
     outStats.distanceEvaluations += qPivDists.size();
+    const FastQueryContext ctx(mGrid_, query, qPivDists);
+    outStats.distanceEvaluations += ctx.ballCentroidEvals;
 
     std::vector<std::size_t> survivingClusters;
+    std::vector<std::pair<std::size_t, std::size_t>> survivingSlices;
     survivingClusters.reserve(clusters.size());
+    survivingSlices.reserve(clusters.size());
     std::size_t survivingObjects = 0;
     for (std::size_t c = 0; c < clusters.size(); ++c) {
-        if (!mGrid_.canPruneCluster(clusters[c], qPivDists, radius)) {
-            survivingClusters.push_back(c);
-            survivingObjects += clusters[c].flatCount;
+        if (!ctx.isClusterPruned(c, clusters[c], radius)) {
+            const auto sl = ctx.activeClusterSlice(c, clusters[c], radius);
+            if (sl.first < sl.second) {
+                survivingClusters.push_back(c);
+                survivingSlices.push_back(sl);
+                survivingObjects += (sl.second - sl.first);
+            }
         }
     }
 
@@ -1084,7 +1330,6 @@ std::vector<MetricObject> MGridQuery::executeRangeSearch(const QueryParameter& p
         return {};
     }
 
-    const FastQueryContext ctx(mGrid_, query, qPivDists);
     const float fPivThresh = ctx.floatPivThreshold(radius);
     const double dPivThresh = ctx.doublePivThreshold(radius);
     const float boundSqFloat = ctx.floatL2SqThreshold(radius);
@@ -1092,10 +1337,10 @@ std::vector<MetricObject> MGridQuery::executeRangeSearch(const QueryParameter& p
 
     if (!useParallel) {
         std::vector<Candidate> matches;
-        for (std::size_t cIdx : survivingClusters) {
-            const Cluster& cluster = clusters[cIdx];
-            const std::size_t endFlat = cluster.flatOffset + cluster.flatCount;
-            for (std::size_t f = cluster.flatOffset; f < endFlat; ++f) {
+        for (std::size_t sIdx = 0; sIdx < survivingClusters.size(); ++sIdx) {
+            const std::size_t sliceBegin = survivingSlices[sIdx].first;
+            const std::size_t sliceEnd = survivingSlices[sIdx].second;
+            for (std::size_t f = sliceBegin; f < sliceEnd; ++f) {
                 if (ctx.isPrunedByPivots(f, fPivThresh, dPivThresh)) {
                     continue;
                 }
@@ -1127,11 +1372,11 @@ std::vector<MetricObject> MGridQuery::executeRangeSearch(const QueryParameter& p
     tiles.reserve(survivingClusters.size() * 2);
     for (std::size_t sIdx = 0; sIdx < survivingClusters.size(); ++sIdx) {
         const std::size_t cIdx = survivingClusters[sIdx];
-        const Cluster& c = clusters[cIdx];
-        const std::size_t endFlat = c.flatOffset + c.flatCount;
-        for (std::size_t off = c.flatOffset; off < endFlat; off += tileSize) {
+        const std::size_t sliceBegin = survivingSlices[sIdx].first;
+        const std::size_t sliceEnd = survivingSlices[sIdx].second;
+        for (std::size_t off = sliceBegin; off < sliceEnd; off += tileSize) {
             tiles.push_back(
-                ClusterTile{cIdx, sIdx, off, std::min<std::size_t>(endFlat, off + tileSize)});
+                ClusterTile{cIdx, sIdx, off, std::min<std::size_t>(sliceEnd, off + tileSize)});
         }
     }
 

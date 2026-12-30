@@ -616,14 +616,19 @@ def main() -> int:
     if not mgrid_bin.exists():
         raise FileNotFoundError(f"MGridBench binary not found at {mgrid_bin}. Build with cmake first.")
 
-    # If running on high-D vectors (D >= 64) with a small default pivot count (e.g. P=6),
-    # automatically benchmark P=24 as well so the report shows both kernel speedup and pivot scaling.
-    pivot_configs = [args.pivots]
-    if d >= 64 and args.pivots < 16 and n >= 1000:
-        pivot_configs.append(24)
+    # Benchmark M-Grid Baseline alongside exact PCA Split-Head Early-Exit and PCA + Ball/Annulus Pruning.
+    # Each variant runs in its own isolated OS subprocess for clean Peak RSS measurement.
+    mgrid_variants = [
+        ("base", "Baseline", 0, 0, 32),
+    ]
+    if args.metric == "l2" and d >= 16 and n >= 100:
+        head_dim = min(32, max(8, (d // 4) & ~7)) if d < 64 else 32
+        mgrid_variants.append(("pca", f"PCA-EE(H={head_dim})", 1, 0, head_dim))
+        mgrid_variants.append(("pca_ball", f"PCA-EE+Ball(H={head_dim})", 1, 1, head_dim))
 
-    for piv_count in pivot_configs:
-        mgrid_json = out_dir / f"mgrid_ram_p{piv_count}.json"
+    piv_count = args.pivots
+    for tag, label_suffix, pca_flag, ball_flag, head_dim in mgrid_variants:
+        mgrid_json = out_dir / f"mgrid_{tag}_ram_p{piv_count}.json"
         cmd = [
             str(mgrid_bin),
             "--dataset", str(base_bin),
@@ -635,31 +640,34 @@ def main() -> int:
             "--clusters", str(args.clusters),
             "--metric", args.metric,
             "--pseudo-grid", str(args.pseudo_grid),
+            "--pca-early-exit", str(pca_flag),
+            "--ball-pruning", str(ball_flag),
+            "--pca-head-dim", str(head_dim),
             "--threads", str(args.threads),
             "--warmup", str(args.warmup),
             "--mode", "all",
             "--out-json", str(mgrid_json),
         ]
-        print(f"\n[Run] M-Grid (RAM float32, P={piv_count}): {' '.join(cmd)}")
+        print(f"\n[Run] M-Grid {label_suffix} (RAM fp32, P={piv_count}): {' '.join(cmd)}")
         subprocess.run(cmd, check=True)
         with open(mgrid_json, "r", encoding="utf-8") as f:
             res = json.load(f)
-            res["engine"] = f"MGrid (RAM fp32, P={piv_count})"
+            res["engine"] = f"MGrid {label_suffix} (RAM fp32, P={piv_count})"
             for r in res["runs"]:
-                r["name"] = f"{r['name']}_p{piv_count}"
+                r["name"] = f"{r['name']}_{tag}_p{piv_count}"
             all_results.append(res)
 
         if args.include_mmap:
-            mmap_json = out_dir / f"mgrid_mmap_p{piv_count}.json"
-            mmap_file = out_dir / f"mgrid_level3_p{piv_count}.mmap"
+            mmap_json = out_dir / f"mgrid_{tag}_mmap_p{piv_count}.json"
+            mmap_file = out_dir / f"mgrid_{tag}_level3_p{piv_count}.mmap"
             cmd_mmap = cmd[:-2] + ["--mmap-file", str(mmap_file), "--out-json", str(mmap_json)]
-            print(f"\n[Run] M-Grid (Disk mmap Level-3, P={piv_count}): {' '.join(cmd_mmap)}")
+            print(f"\n[Run] M-Grid {label_suffix} (Disk mmap, P={piv_count}): {' '.join(cmd_mmap)}")
             subprocess.run(cmd_mmap, check=True)
             with open(mmap_json, "r", encoding="utf-8") as f:
                 res = json.load(f)
-                res["engine"] = f"MGrid (Disk mmap, P={piv_count})"
+                res["engine"] = f"MGrid {label_suffix} (Disk mmap, P={piv_count})"
                 for r in res["runs"]:
-                    r["name"] = f"{r['name'].replace('mgrid_', 'mgrid_mmap_')}_p{piv_count}"
+                    r["name"] = f"{r['name'].replace('mgrid_', 'mgrid_mmap_')}_{tag}_p{piv_count}"
                 all_results.append(res)
             if mmap_file.exists():
                 mmap_file.unlink()

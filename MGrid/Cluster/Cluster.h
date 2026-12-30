@@ -12,6 +12,7 @@ class Cluster {
 public:
     std::vector<int> listOfIndexes;
     std::vector<double> mean;
+    std::vector<float> meanFloat;
     std::vector<double> gridMean;
     std::vector<double> centroid;
     std::vector<std::vector<double>> points;
@@ -27,6 +28,10 @@ public:
     // Contiguous Level-3 slice [flatOffset, flatOffset + flatCount) inside MGrid's flat arrays
     std::size_t flatOffset = 0;
     std::size_t flatCount = 0;
+
+    // Exact metric annulus bounds [minCenterDist, coveringRadius] = [min, max]_{s in C} d(s, meanFloat)
+    double minCenterDist = 0.0;
+    double coveringRadius = -1.0;
 
     bool isPseudoGridClustered = false;
     bool isPruned = false;

@@ -338,6 +338,9 @@ void printUsage() {
         << "  --clusters <C>                             Number of clusters (default: 100)\n"
         << "  --metric <l2|l1>                           Distance metric (default: l2)\n"
         << "  --pseudo-grid <0|1>                        Use ICDE 2005 k-D pseudo-grid (default: 1)\n"
+        << "  --pca-early-exit <0|1>                     Exact orthogonal PCA split-head/tail early exit (default: 0)\n"
+        << "  --ball-pruning <0|1>                       Exact cluster ball & annulus binary-search pruning (default: 0)\n"
+        << "  --pca-head-dim <H>                         Head dimensions kept hot in RAM for PCA early exit (default: 32)\n"
         << "  --mode <seq|par|batch|all>                 Execution mode (default: all)\n"
         << "  --threads <W>                              Worker threads (default: hardware_concurrency)\n"
         << "  --mmap-file <path>                         Disk-backed POSIX mmap Level-3 file\n"
@@ -366,6 +369,9 @@ int main(int argc, char** argv) {
     int numRings = 12;
     int numClusters = 100;
     bool usePseudoGrid = true;
+    bool enablePcaEarlyExit = false;
+    bool enableBallPruning = false;
+    std::size_t pcaHeadDim = 32;
     std::size_t numThreads = std::max<std::size_t>(1, std::thread::hardware_concurrency());
     std::size_t warmupCount = 20;
 
@@ -409,6 +415,12 @@ int main(int argc, char** argv) {
             metricStr = requireVal(arg);
         } else if (arg == "--pseudo-grid") {
             usePseudoGrid = (std::stoi(requireVal(arg)) != 0);
+        } else if (arg == "--pca-early-exit") {
+            enablePcaEarlyExit = (std::stoi(requireVal(arg)) != 0);
+        } else if (arg == "--ball-pruning") {
+            enableBallPruning = (std::stoi(requireVal(arg)) != 0);
+        } else if (arg == "--pca-head-dim") {
+            pcaHeadDim = std::stoull(requireVal(arg));
         } else if (arg == "--mode") {
             mode = requireVal(arg);
         } else if (arg == "--threads") {
@@ -466,13 +478,21 @@ int main(int argc, char** argv) {
         numClusters,
         metricType,
         usePseudoGrid,
-        mmapFile);
+        mmapFile,
+        25,
+        42,
+        enablePcaEarlyExit,
+        enableBallPruning,
+        pcaHeadDim);
     const auto tBuildEnd = std::chrono::steady_clock::now();
     const double buildMs =
         std::chrono::duration<double, std::milli>(tBuildEnd - tBuildStart).count();
 
     const std::size_t baseRows = base.rows;
     const std::size_t dim = base.dim;
+    const bool actualPca = grid.hasPcaEarlyExit();
+    const bool actualBall = grid.usesBallPruning();
+    const std::size_t actualHeadDim = grid.getPcaHeadDim();
     const double indexMB = static_cast<double>(grid.estimatedMemoryBytes()) / (1024.0 * 1024.0);
 
     // Free raw input base matrix immediately after build to keep Peak RSS minimal
@@ -632,6 +652,8 @@ int main(int argc, char** argv) {
               << " NQ=" << queryObjects.size() << " K=" << k
               << " | Metric=" << metricStr
               << " | Pivots=" << numPivots << " Rings=" << numRings << " Clusters=" << numClusters
+              << " | PCA=" << (actualPca ? ("yes(H=" + std::to_string(actualHeadDim) + ")") : "no")
+              << " | Ball=" << (actualBall ? "yes" : "no")
               << " | MMap=" << (!mmapFile.empty() ? "yes" : "no") << "\n";
     std::cout << "Build: " << buildMs << " ms | Index RAM: " << indexMB
               << " MB | Peak RSS: " << peakRssMB << " MB\n\n";
@@ -670,6 +692,9 @@ int main(int argc, char** argv) {
         out << "  \"rings\": " << numRings << ",\n";
         out << "  \"clusters\": " << numClusters << ",\n";
         out << "  \"pseudo_grid\": " << (usePseudoGrid ? "true" : "false") << ",\n";
+        out << "  \"pca_early_exit\": " << (actualPca ? "true" : "false") << ",\n";
+        out << "  \"ball_pruning\": " << (actualBall ? "true" : "false") << ",\n";
+        out << "  \"pca_head_dim\": " << actualHeadDim << ",\n";
         out << "  \"mmap\": " << (!mmapFile.empty() ? "true" : "false") << ",\n";
         out << "  \"threads\": " << numThreads << ",\n";
         out << "  \"build_ms\": " << buildMs << ",\n";
