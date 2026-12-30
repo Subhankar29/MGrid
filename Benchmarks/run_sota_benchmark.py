@@ -321,6 +321,50 @@ def run_worker_engine(args) -> int:
             }
         )
 
+    elif args.worker == "faiss_gpu_flat":
+        import faiss  # type: ignore
+
+        if not hasattr(faiss, "get_num_gpus") or faiss.get_num_gpus() <= 0:
+            print("[faiss_gpu_flat] Skipping: no CUDA GPU available for FAISS.")
+            return 0
+        res = faiss.StandardGpuResources()
+        t0 = time.perf_counter()
+        cpu_idx = faiss.IndexFlatL1(d) if metric == "l1" else faiss.IndexFlatL2(d)
+        index = faiss.index_cpu_to_gpu(res, 0, cpu_idx)
+        index.add(base)
+        result["build_ms"] = (time.perf_counter() - t0) * 1000.0
+
+        for i in range(warmup):
+            index.search(queries[i : i + 1], k)
+        lats = np.empty(nq, dtype=np.float64)
+        pred = np.empty((nq, k), dtype=np.int32)
+        t_all = time.perf_counter()
+        for i in range(nq):
+            ts = time.perf_counter()
+            _, ids = index.search(queries[i : i + 1], k)
+            lats[i] = (time.perf_counter() - ts) * 1e6
+            pred[i] = ids[0]
+        total_s = time.perf_counter() - t_all
+        m = summarize_latencies(lats, total_s, nq)
+        m["name"] = "faiss_gpu_flat_single"
+        m["recall_at_k"] = compute_recall(pred, gt, k)
+        result["runs"].append(m)
+
+        t_b = time.perf_counter()
+        _, pred_b = index.search(queries, k)
+        total_b = time.perf_counter() - t_b
+        result["runs"].append(
+            {
+                "name": "faiss_gpu_flat_batch",
+                "mean_us": (total_b * 1e6) / nq,
+                "p50_us": (total_b * 1e6) / nq,
+                "p95_us": (total_b * 1e6) / nq,
+                "p99_us": (total_b * 1e6) / nq,
+                "qps": nq / total_b,
+                "recall_at_k": compute_recall(pred_b, gt, k),
+            }
+        )
+
     elif args.worker == "faiss_ivf":
         import faiss  # type: ignore
 
@@ -573,6 +617,7 @@ def main() -> int:
     parser.add_argument("--data-dir", type=str, default="bench_data")
     parser.add_argument("--out-dir", type=str, default="bench_results")
     parser.add_argument("--mgrid-bin", type=str, default="build/MGridBench")
+    parser.add_argument("--mgrid-gpu-bin", type=str, default="", help="Optional CUDA MGridGpuBench binary")
     parser.add_argument("--max-base", type=int, default=0, help="0 = full dataset")
     parser.add_argument("--max-queries", type=int, default=500)
     parser.add_argument("--syn-n", type=int, default=20000)
@@ -674,10 +719,43 @@ def main() -> int:
             if mmap_file.exists():
                 mmap_file.unlink()
 
+    # Optional: CUDA GPU exact M-Grid benchmark (dual 32D/128D annulus + warp-ballot PCA split-head)
+    if args.mgrid_gpu_bin and args.metric == "l2" and d >= 16:
+        gpu_bin = Path(args.mgrid_gpu_bin)
+        if gpu_bin.exists():
+            gpu_clusters = [args.clusters]
+            if d >= 64 and n >= 100000 and args.clusters < 1024:
+                gpu_clusters.append(1024)
+            head_dim = min(32, max(8, (d // 4) & ~7)) if d < 64 else 32
+            for cl_count in gpu_clusters:
+                gpu_json = out_dir / f"mgrid_gpu_c{cl_count}.json"
+                g_cmd = [
+                    str(gpu_bin),
+                    "--dataset", str(base_bin),
+                    "--queries", str(query_bin),
+                    "--gt", str(gt_bin),
+                    "--k", str(args.k),
+                    "--pivots", str(args.pivots),
+                    "--rings", str(args.rings),
+                    "--clusters", str(cl_count),
+                    "--pca-head-dim", str(head_dim),
+                    "--warmup", str(args.warmup),
+                    "--out-json", str(gpu_json),
+                ]
+                print(f"\n[Run] M-Grid CUDA GPU (C={cl_count}, H={head_dim}): {' '.join(g_cmd)}")
+                subprocess.run(g_cmd, check=True)
+                with open(gpu_json, "r", encoding="utf-8") as f:
+                    res = json.load(f)
+                    dev_name = res.get("device", "CUDA")
+                    res["engine"] = f"MGrid-GPU ({dev_name}, C={cl_count})"
+                    for r in res["runs"]:
+                        r["name"] = f"{r['name']}_c{cl_count}"
+                    all_results.append(res)
+
     # 3. Subprocess-isolated SOTA engines
     candidate_workers = []
     if module_available("faiss"):
-        candidate_workers.extend(["faiss_flat", "faiss_ivf", "faiss_hnsw"])
+        candidate_workers.extend(["faiss_flat", "faiss_gpu_flat", "faiss_ivf", "faiss_hnsw"])
     else:
         print("[Skip] faiss not installed (install with `pip install faiss-cpu`).")
 

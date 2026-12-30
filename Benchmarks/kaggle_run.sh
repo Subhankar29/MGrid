@@ -61,6 +61,7 @@ case "${ACTION}" in
         CLUSTERS="200"
         INCLUDE_MMAP="True"
         INCLUDE_QDRANT="False"
+        ENABLE_GPU="false"
         SKIP_DATASET=0
         WAIT_FOR_DONE=0
         OUT_DIR="${REPO_ROOT}/bench_results_kaggle"
@@ -78,6 +79,7 @@ case "${ACTION}" in
                 --clusters) CLUSTERS="$2"; shift 2 ;;
                 --include-mmap) [[ "$2" == "0" || "$2" == "false" || "$2" == "False" ]] && INCLUDE_MMAP="False" || INCLUDE_MMAP="True"; shift 2 ;;
                 --include-qdrant) [[ "$2" == "1" || "$2" == "true" || "$2" == "True" ]] && INCLUDE_QDRANT="True" || INCLUDE_QDRANT="False"; shift 2 ;;
+                --gpu) ENABLE_GPU="true"; shift ;;
                 --skip-dataset) SKIP_DATASET=1; shift ;;
                 --wait) WAIT_FOR_DONE=1; shift ;;
                 --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -168,7 +170,7 @@ PY
   "language": "python",
   "kernel_type": "notebook",
   "is_private": true,
-  "enable_gpu": false,
+  "enable_gpu": ${ENABLE_GPU},
   "enable_tpu": false,
   "enable_internet": true,
   "keywords": [],
