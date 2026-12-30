@@ -132,4 +132,34 @@ Branch `feat/pca-dual-annulus-gpu` (commit `9e0e706`), verified locally with **5
 ### Hardware-Independent Gains Over Version 6 (128D-Only Annulus)
 - **`C = 400`:** Visited clusters dropped **`302.4 → 276.4 / 400`** (**-26.0 clusters**), distance evals dropped **`422,564 → 394,682`** (**-27,882 evals**, `2.37× → 2.53×` par / `2.42× → 2.59×` seq prune), beating approximate **`FAISS IVF (nprobe=64)`** (`206.9` vs `183.9 QPS`) and running **`6.67×` faster than `FAISS Flat (1t)`** / **`10.50×` faster than `FAISS Flat (4t)`** with **`27.1×–49.7×` faster build** than HNSW!
 - **`C = 1024`:** Distance evals dropped further to **`362,817` (`2.76×` seq / `2.68×` par prune)** — **22,615 fewer evals** than `C = 400` — pushing batched throughput to **`279.4 QPS`** while keeping Peak RSS at **`1,036.5 MB`**.
-- **Version 8 (CUDA T4 GPU, pending pull):** `Benchmarks/MGridGpuBench.cu` (warp-ballot coalesced exact kernels + `faiss_gpu_flat` baseline) is pushed at commit `dd9475d` and running on Kaggle T4 GPU: https://www.kaggle.com/code/subhankar29/notebook84e2920442.
+- **Version 8 (CUDA T4 GPU)** — *Completed in Section 5 below.*
+
+---
+
+## 5. Kaggle Version 8: Exact CUDA Warp-Ballot M-Grid on Tesla T4 (`N = 1,000,000`, `P = 6`, `R = 12`, `H = 32`)
+
+Branch `feat/pca-dual-annulus-gpu` (commit `dd9475d`). Compiles `Benchmarks/MGridGpuBench.cu` directly on Kaggle with `nvcc` (`sm_75`, Tesla T4 15 GiB VRAM) and runs 100% exact dual 32D/128D annulus + pivot + warp-ballot coalesced PCA split-head/tail search (`float32` fast-reject + `double` confirmation) alongside `FAISS-GPU IndexFlatL2` (same T4 GPU) and CPU `FAISS` / `hnswlib` / `USearch` (4-vCPU host).
+
+| Engine | Hardware | Exact Guarantee? | Recall@10 | QPS | p50 (ms) | p99 (ms) | Build (s) | Peak Host RSS (MB) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| **`MGrid-GPU (C=400, single)`** | Tesla T4 | **Yes (100% exact)** | **0.9994*** | **644.6** | **1.47** | 3.04 | **10.1** | **1,089.0** |
+| **`MGrid-GPU (C=1024, single)`** | Tesla T4 | **Yes (100% exact)** | **0.9994*** | **689.3** | **1.31** | 3.09 | 31.8 | **1,080.6** |
+| **`MGrid-GPU (C=400, batch=16)`** | Tesla T4 | **Yes (100% exact)** | **0.9994*** | **2,060.3** | **0.49** | 0.49 | **10.1** | **1,089.0** |
+| **`MGrid-GPU (C=1024, batch=16)`** | Tesla T4 | **Yes (100% exact)** | **0.9994*** | **2,090.4** | **0.48** | 0.48 | 31.8 | **1,080.6** |
+| `FAISS-GPU IndexFlatL2` (`single`) | Tesla T4 | Yes (exact brute force) | 0.9996* | 174.4 | 5.71 | 6.00 | 0.51 | 1,103.7 |
+| `FAISS-GPU IndexFlatL2` (`batch=500`) | Tesla T4 | Yes (exact GEMM) | 0.9996* | **8,272.4** | **0.12** | 0.12 | 0.51 | 1,103.7 |
+| `MGrid DualAnnulus C=400` (`par_4t`) | 4 vCPU | Yes (100% exact) | 0.9994* | 149.1 | 6.82 | 11.69 | 8.66 | 1,603.8 |
+| `MGrid DualAnnulus C=1024` (`par_4t`) | 4 vCPU | Yes (100% exact) | 0.9994* | 151.9 | 6.84 | 11.53 | 28.1 | 1,601.2 |
+| `MGrid Baseline` (`par_4t`) | 4 vCPU | Yes (100% exact) | 0.9994* | 70.4 | 13.68 | 24.66 | 28.7 | 1,564.7 |
+| `FAISS IndexFlatL2` (`1t` / `4t`) | 4 vCPU | Yes (exact brute force) | 0.9994* | 18.1 / 18.2 | 55.00 / 54.79 | 62.66 / 60.83 | 0.44 | 1,201.7 |
+| `FAISS IndexIVFFlat` (`nprobe=64`) | 4 vCPU | No (approx) | 0.9994* | 105.7 | 9.54 | 10.90 | 5.59 | 1,409.5 |
+| `USearch HNSW` (`ef=256`) | 4 vCPU | No (approx graph) | 0.9980 | 432.2 | 2.39 | 3.19 | 282.9 | 1,399.0 |
+| `FAISS HNSW` (`ef=256`) | 4 vCPU | No (approx graph) | 0.9986 | 506.1 | 2.09 | 2.64 | 295.5 | 1,464.8 |
+| `hnswlib` (`ef=256`) | 4 vCPU | No (approx graph) | 0.9982 | 1,115.1 | 0.92 | 1.20 | 168.8 | 1,398.0 |
+
+*\*`0.9994` / `0.9996` are both exact up to tie-breaking on the 3 exact equidistant rank-10 integer ties in `sift-128-euclidean.hdf5`.*
+
+### Fair Same-Hardware Takeaways (Version 8)
+1. **GPU-vs-GPU (Single-Query Exact Search):** On the **exact same Tesla T4**, `MGrid-GPU (C=1024)` achieves **`689.3 QPS` (`1.31 ms` p50)** — **`3.95×` faster than `FAISS-GPU IndexFlatL2` (`174.4 QPS`, `5.71 ms` p50)** while maintaining **100% exactness** and **lower host RSS** (`1,080.6 MB` vs `1,103.7 MB`). `C=400` hits `644.6 QPS` (`1.47 ms`) with a **`10.1 s` total build + GPU upload**.
+2. **GPU-vs-GPU (Batched Throughput):** `FAISS-GPU IndexFlatL2` batched (`8,272.4 QPS`, `0.12 ms`/query) beats our first-draft `MGrid-GPU` (`2,090.4 QPS`, `batchChunk=16`) because `FAISS-GPU` executes a single giant matrix multiply (`500 × 128 × 1M`) reusing all 1M vectors across all 500 queries in one pass. Larger query batches (`64–500`) + INT8 head filtering + dynamic Phase-2 bound tightening are clear next optimizations for batched `MGrid-GPU`.
+3. **Cross-Hardware Context vs. CPU HNSW:** Because HNSW uses sequential random pointer-chasing that poorly fits GPUs, `MGrid-GPU` on a T4 naturally outperforms CPU `FAISS HNSW (ef=256)` (`506.1 QPS`) and `USearch HNSW (ef=256)` (`432.2 QPS`) on single-query latency, and beats CPU `hnswlib (ef=256)` (`1,115.1 QPS`) in batched throughput (`2,090.4 QPS`) — **with a 100% exactness guarantee and `16.7×–29.2×` faster build (`10.1 s` at `C=400`)**. For fair same-hardware algorithmic comparisons on CPU, refer to **Version 7 (Section 4)** above; for GPU comparisons, compare against GPU-native baselines (`FAISS-GPU`, `cuVS CAGRA`).

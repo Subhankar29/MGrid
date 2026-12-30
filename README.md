@@ -274,7 +274,22 @@ Adding exact 32D PCA-head covering bounds (`minHeadCenterDist`, `headCoveringRad
 | `FAISS HNSW` / `hnswlib` (`ef=256`) | approx | 0.9984 / 0.9982 | 1,211.1 / 1,193.2 | 0.84 / 0.86 | — | — | 148.7 / 156.1 | 1,316.5 / 1,395.5 |
 
 - **Exact single-query `206.9 QPS`** beats approximate **`FAISS IVF (nprobe=64)`** (`183.9 QPS`), runs **`6.67×` faster than `FAISS Flat (1t)`** / **`10.50×` faster than `FAISS Flat (4t)`**, cuts visited clusters **`302.4 → 276.4 / 400`** vs. Version 6, and builds **`27.1×–49.7×` faster than HNSW** (`5.5 s`).
-- **CUDA GPU Benchmark (`Benchmarks/MGridGpuBench.cu`, commit `dd9475d`):** Warp-ballot coalesced exact dual-annulus GPU engine pushed and running on Kaggle T4 GPU (Version 8, pending results pull).
+
+### 6. Exact CUDA GPU M-Grid on Tesla T4 (Kaggle Version 8, `Benchmarks/MGridGpuBench.cu`)
+
+Running exact warp-ballot coalesced dual-annulus + PCA split-head/tail CUDA kernels on **Kaggle Tesla T4 (15 GiB VRAM)** against `FAISS-GPU IndexFlatL2` (same T4) and CPU HNSW baselines (4-vCPU host), achieving **100% exactness (`Recall@10 = 0.9994`*)**:
+
+| Engine | Hardware | Recall@10 | QPS | p50 (ms) | Build (s) | Peak Host RSS (MB) |
+|---|---|---:|---:|---:|---:|---:|
+| **`MGrid-GPU (C=400, single)`** | Tesla T4 | **0.9994*** | **644.6** | **1.47** | **10.1** | **1,089.0** |
+| **`MGrid-GPU (C=1024, single)`** | Tesla T4 | **0.9994*** | **689.3** | **1.31** | 31.8 | **1,080.6** |
+| **`MGrid-GPU (C=1024, batch=16)`** | Tesla T4 | **0.9994*** | **2,090.4** | **0.48** | 31.8 | **1,080.6** |
+| `FAISS-GPU IndexFlatL2` (`single` / `batch`) | Tesla T4 | 0.9996* | 174.4 / **8,272.4** | 5.71 / **0.12** | 0.51 | 1,103.7 |
+| `MGrid DualAnnulus C=400` (`par_4t`) | 4 vCPU | 0.9994* | 149.1 | 6.82 | 8.66 | 1,603.8 |
+| `FAISS HNSW` / `USearch` (`ef=256`) | 4 vCPU | 0.9986 / 0.9980 | 506.1 / 432.2 | 2.09 / 2.39 | 295.5 / 282.9 | 1,464.8 / 1,399.0 |
+| `hnswlib` (`ef=256`) | 4 vCPU | 0.9982 | 1,115.1 | 0.92 | 168.8 | 1,398.0 |
+
+On the **same Tesla T4 GPU**, `MGrid-GPU (C=1024)` is **`3.95×` faster than `FAISS-GPU IndexFlatL2`** on single-query exact search (`1.31 ms` vs `5.71 ms`). See [Benchmarks/RESULTS_SIFT1M.md](Benchmarks/RESULTS_SIFT1M.md) for the full table and same-hardware vs. cross-hardware methodology notes.
 
 ---
 
