@@ -158,6 +158,9 @@ For large datasets (`100k–1M+` vectors), `MGrid::buildFromFlatFloat(...)` buil
 # In-RAM float32 compact mode
 ./build/MGridBench --dataset synthetic --n 20000 --dim 128 --nq 100 --k 10 --pivots 6 --rings 12 --clusters 100 --mode all
 
+# Exact PCA split-head/tail early exit + cluster ball/annulus pruning
+./build/MGridBench --dataset synthetic --n 20000 --dim 128 --nq 100 --k 10 --pivots 6 --rings 12 --clusters 100 --pca-early-exit 1 --ball-pruning 1 --pca-head-dim 32 --mode all
+
 # Disk-backed POSIX mmap Level-3 mode (~10x lower RAM)
 ./build/MGridBench --dataset synthetic --n 20000 --dim 128 --nq 100 --k 10 --mmap-file /tmp/mgrid_l3.bin --mode all
 ```
@@ -232,6 +235,29 @@ Following the SIFT-250K baseline, M-Grid was optimized with an 8-wide unrolled p
 | **After (`P = 16`, pure `fp32` + no `sqrt`)** | **`64.1 ms` (`5.6×` faster)** | **`45.0 µs` (`8.8×` faster)** | **`16,580`** | **`64,701`** | `1,283 / 20k` | **`15.59×`** |
 | **After (`P = 24`, pure `fp32` + no `sqrt`)** | **`86.0 ms` (`4.2×` faster)** | **`41.0 µs` (`9.6×` faster)** | **`18,648`** | **`95,095`** | `807 / 20k` | **`24.78×`** |
 | **After (`P = 32`, pure `fp32` + no `sqrt`)** | `106.8 ms` | `45.7 µs` | **`19,866`** | **`103,319`** | `672 / 20k` | **`29.75×`** |
+
+---
+
+### 4. Full SIFT-1M (`N = 1,000,000`) & Exact PCA Early-Exit + Ball/Annulus Results (Kaggle Version 6)
+
+Full benchmark tables and memory-bandwidth analysis are documented in [Benchmarks/RESULTS_SIFT1M.md](Benchmarks/RESULTS_SIFT1M.md). On branch `feat/pca-early-exit`, centered orthogonal PCA split-head/tail early exit (`16 → 32 → +32` chunks) combined with sampled 32D-PCA K-means++ ball and sorted-annulus pruning passed **Suite 5 (`5/5` suites, `18,405/18,405` assertions + UBSan clean)** and improved full SIFT-1M (`N = 1,000,000`, `D = 128`, `NQ = 500`, `K = 10`, `P = 6`, `R = 12`, `C = 400`) on the same 4-vCPU Kaggle VM:
+
+| Engine / Variant | Run | Recall@10 | QPS | Speedup vs. Base | p50 (ms) | Build (s) | Peak RSS (MB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MGrid Baseline (RAM fp32) | `seq` | 0.9994* | 31.5 | 1.00× | 30.65 | 43.7 | 1,564.7 |
+| MGrid + PCA-EE (`H=32`, RAM) | `seq` | 0.9994* | 56.9 | **1.81×** | 16.94 | 46.1 | 1,580.6 |
+| **MGrid + PCA-EE + Ball (`H=32`, RAM)** | `seq` | **0.9994*** | **71.7** | **2.28×** | **14.26** | **11.1** | 1,592.3 |
+| MGrid Baseline (`mmap`) | `par_4t` | 0.9994* | 68.3 | 1.00× | 13.97 | 43.2 | 1,036.5 |
+| MGrid + PCA-EE (`H=32`, `mmap`) | `par_4t` | 0.9994* | 97.5 | **1.43×** | 9.88 | 46.1 | 1,036.5 |
+| **MGrid + PCA-EE + Ball (`H=32`, `mmap`)** | `par_4t` | **0.9994*** | **118.0** | **1.73×** | **8.65** | **11.0** | **1,036.5** |
+| **MGrid + PCA-EE + Ball (`H=32`, RAM)** | `batch_4t` | **0.9994*** | **135.3** | **1.88×** | **30.10** | **11.1** | 1,592.3 |
+| `FAISS IndexFlatL2` (`1t` / `4t`) | exact | 0.9994* | 20.2 / 15.9 | — | 49.42 / 62.34 | 0.37 | 1,047.8 |
+| `FAISS IndexIVFFlat` (`nprobe=64`) | approx | 0.9994* | 119.2 | — | 8.42 | 3.09 | 1,260.4 |
+| `hnswlib` (`ef=256`) | approx | 0.9986 | 1,268.2 | — | 0.82 | 167.3 | 1,396.8 |
+
+*\*`0.9994` is **100% mathematically exact** on full SIFT-1M (identical to `FAISS IndexFlatL2` and `FAISS IVF nprobe=400` due to 3 exact equidistant rank-10 integer ties).*
+
+**Key CLI flags (`MGridBench`):** `--pca-early-exit <0|1>`, `--ball-pruning <0|1>`, `--pca-head-dim <H>` (default `32`).
 
 ---
 
