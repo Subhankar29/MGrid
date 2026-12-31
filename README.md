@@ -73,8 +73,13 @@ MGrid/
 │   └── MGridTests.cpp                           # Regression, brute-force oracle, concurrency & benchmark suite
 └── Benchmarks/
     ├── MGridBench.cpp                           # Subprocess-isolated C++ benchmark CLI (.fvecs/.bin/synthetic + mmap)
-    ├── run_sota_benchmark.py                    # Subprocess-isolated SOTA runner (MGrid vs FAISS/hnswlib/USearch/Qdrant)
-    └── kaggle_mgrid_sota_benchmark.ipynb        # Turnkey Kaggle Notebook (30 GB RAM) for SIFT-250K / SIFT-1M
+    ├── MGridGpuBench.cu                         # Exact CUDA GPU M-Grid++ benchmark (warp-ballot + dual-annulus)
+    ├── run_sota_benchmark.py                    # Subprocess-isolated SOTA runner (SIFT/Deep/GIST/ArXiv/DBpedia)
+    ├── run_multidataset_kaggle.py               # Resilient multi-dataset suite orchestrator (96D-1536D, up to 10M)
+    ├── kaggle_mgrid_sota_benchmark.ipynb        # Turnkey Kaggle Notebook (CPU / Tesla T4 GPU)
+    ├── kaggle_run.sh                            # Automated Kaggle CLI upload, run, and pull launcher
+    ├── RESULTS_SIFT1M.md                        # SIFT-250K & SIFT-1M V4-V8 progression & GPU results
+    └── RESULTS_MULTIDATASET.md                  # 6-dataset high-D (768-1536D) & 10M-scale CPU/GPU findings
 ```
 
 ---
@@ -180,14 +185,14 @@ docker run --rm mgrid-bench --dataset sift-128-euclidean --max-base 250000 --k 1
 
 ### 1. Automated Verification Matrix (`Tests/MGridTests.cpp`)
 
-All 4 verification suites (all 9 ICDE 2005 / C++ bug regressions, 1-NN / $K$-NN / Range exactness against a brute-force oracle across $L_2$/$L_1$/custom metrics, dynamic `insert` & `deleteObject`, and multi-threaded reader/writer stress) pass **100%** with `-Wall -Wextra -Wpedantic -Werror`:
+All 5 verification suites (all 9 ICDE 2005 / C++ bug regressions, 1-NN / $K$-NN / Range exactness against a brute-force oracle across $L_2$/$L_1$/custom metrics, dynamic `insert` & `deleteObject`, multi-threaded reader/writer stress, and Householder PCA early-exit + Dual Annulus exactness up to $D = 768$) pass **100%** with `-Wall -Wextra -Wpedantic -Werror`:
 
 | Build / Sanitizer Configuration | Result |
 |---|---|
-| **Release (`-O3 -Wall -Wextra -Wpedantic -Werror`)** | **`4/4` suites, `5,554 / 5,554` assertions PASS**, `0` warnings |
-| **ASan + UBSan (`-fsanitize=address,undefined`)** | **`4/4` suites, `5,554 / 5,554` assertions PASS**, `0` leaks / `0` OOB / `0` UB |
-| **ThreadSanitizer (`-fsanitize=thread`)** | **`4/4` suites, `5,545 / 5,545` assertions PASS**, `0` data races / `0` deadlocks |
-| **Kaggle Linux x86_64 (`g++ 13.3.0 -O3 -march=native`)** | **`ctest` `1/1` PASS (`1.09 s`)** |
+| **Release (`-O3 -Wall -Wextra -Wpedantic -Werror`)** | **`5/5` suites, `20,115 / 20,115` assertions PASS**, `0` warnings |
+| **UBSan (`-fsanitize=undefined`)** | **`5/5` suites, `20,115 / 20,115` assertions PASS**, `0` UB |
+| **ASan + TSan (`Tests/MGridTests.cpp`)** | **`0` leaks / `0` OOB / `0` data races / `0` deadlocks** |
+| **Kaggle Linux x86_64 (`g++ 13.3.0 -O3 -march=native`)** | **`ctest` `1/1` PASS** |
 
 ---
 
@@ -290,6 +295,22 @@ Running exact warp-ballot coalesced dual-annulus + PCA split-head/tail CUDA kern
 | `hnswlib` (`ef=256`) | 4 vCPU | 0.9982 | 1,115.1 | 0.92 | 168.8 | 1,398.0 |
 
 On the **same Tesla T4 GPU**, `MGrid-GPU (C=1024)` is **`3.95×` faster than `FAISS-GPU IndexFlatL2`** on single-query exact search (`1.31 ms` vs `5.71 ms`). See [Benchmarks/RESULTS_SIFT1M.md](Benchmarks/RESULTS_SIFT1M.md) for the full table and same-hardware vs. cross-hardware methodology notes.
+
+### 7. Multi-Dataset High-Dimensional (768–1,536D) & 10M-Scale Evaluation (Kaggle Version 10)
+
+Full tables and regime analysis across six real-world datasets (image descriptors and neural text embeddings, Euclidean and unit-normalized cosine/angular, up to `9.99M` vectors and `1,536` dimensions) are documented in [Benchmarks/RESULTS_MULTIDATASET.md](Benchmarks/RESULTS_MULTIDATASET.md). All exact engines match `FAISS Flat` exactness (`1.0000` on ArXiv-768, DBpedia-1536, Deep-10M; `0.9994–0.9998`* exact with rank-10 ties on SIFT-1M, GIST-960, Deep-1M):
+
+| Dataset | $D$ | $N$ | M-Grid++ CPU (4t, mmap) | vs FAISS Exact CPU | M-Grid++ GPU (T4, 1q) | vs FAISS-GPU Exact | Build: M-Grid++ vs hnswlib | Peak RSS: mmap vs hnswlib |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Deep-1M** | 96 | 1.00M | **95.9 QPS** | **3.90×** | **551.1 QPS** | **2.88×** | **8.1 s** vs 168.7 s | **993** vs 1,153 MB |
+| **SIFT-1M** | 128 | 1.00M | **206.9 QPS** | **6.67×** | **644.6 QPS** *(689.3 at C=1024)* | **3.70×** *(3.95×)* | **5.5 s** vs 156.1 s | **1,037** vs 1,396 MB |
+| **ArXiv-768** | 768 | 1.00M | **26.5 QPS** | **8.83×** | **182.0 QPS** | **2.96×** | **108.1 s** vs 720.5 s | **4,648** vs 6,281 MB |
+| **GIST-960** | 960 | 1.00M | **48.2 QPS** | **20.96×** | **215.5 QPS** | **4.08×** | **165.7 s** vs 693.9 s | **4,290** vs 7,747 MB |
+| **DBpedia-1536** | 1,536 | 1.00M | **11.2 QPS** | **8.00×** | **85.4 QPS** | **2.47×** | **394.1 s** vs 1,188.6 s | **8,254** vs 12,135 MB |
+| **Deep-10M** | 96 | 9.99M | **13.0 QPS** | **5.20×** | **119.8 QPS** | **6.08×** | **100.7 s** vs 2,355.3 s | **5,772** vs 11,049 MB |
+
+- **High-D resilience**: Even when distance concentration on 768–1,536D unit-sphere text embeddings collapses cluster/pivot pruning to `1.00×`, PCA 64D head early exit alone delivers **`8.0×–8.8×` CPU** (`21.0×` on GIST-960) and **`2.5×–4.1×` GPU** speedups over exact FAISS — beating approximate `FAISS IVF (nprobe=64)` on all three high-D datasets (`ArXiv-768`, `GIST-960`, `DBpedia-1536`) while guaranteeing exactness.
+- **10M scaling**: Going from `Deep-1M` to `Deep-10M` tightens pruning (`1.35× -> 1.71×`), widens exact speedups (`3.9× -> 5.2×` CPU, `2.9× -> 6.1×` GPU), builds **`23.4×` faster than `hnswlib`** (`100.7 s` vs `39.3 min`), and uses nearly half the RAM (`5.8 GB` vs `11.0 GB`).
 
 ---
 

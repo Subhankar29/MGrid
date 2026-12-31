@@ -454,9 +454,23 @@ struct FastQueryContext {
                 if (dSq > boundSqFloat) {
                     return false;
                 }
-                dSq += computeL2SquaredFloatRaw(qPtr + 16u, hPtr + 16u, pcaHeadDim - 16u);
+                dSq += computeL2SquaredFloatRaw(qPtr + 16u, hPtr + 16u, 16u);
                 if (dSq > boundSqFloat) {
                     return false;
+                }
+                std::size_t hOff = 32u;
+                while (hOff + 32u <= pcaHeadDim) {
+                    dSq += computeL2SquaredFloatRaw(qPtr + hOff, hPtr + hOff, 32u);
+                    if (dSq > boundSqFloat) {
+                        return false;
+                    }
+                    hOff += 32u;
+                }
+                if (hOff < pcaHeadDim) {
+                    dSq += computeL2SquaredFloatRaw(qPtr + hOff, hPtr + hOff, pcaHeadDim - hOff);
+                    if (dSq > boundSqFloat) {
+                        return false;
+                    }
                 }
             } else {
                 dSq = computeL2SquaredFloatRaw(qPtr, hPtr, pcaHeadDim);

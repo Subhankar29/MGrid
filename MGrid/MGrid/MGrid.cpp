@@ -78,8 +78,9 @@ double computePruningEpsForDim(std::size_t dim, double d_pq, double radius) noex
     return scale * std::numeric_limits<double>::epsilon() * mag;
 }
 
-// Pure-C++17 Cyclic Jacobi eigensolver on sample covariance matrix -> exact orthogonal Q (Q^T Q = I)
-// with rows ordered by descending variance (eigenvalue), plus sample mean for centered rotation Q(x - mu).
+// Pure-C++17 Parallel Covariance + Householder Tridiagonalization (tred2) + Transposed Implicit QL (tql2)
+// eigensolver -> exact orthogonal Q (||Q Q^T - I||_inf < 1e-12) ordered by descending eigenvalue,
+// running in ~O(D^3) with 100% contiguous row-major eigenvector updates (fast up to D=1536+).
 bool computePcaOrthogonalBasis(const float* data,
                                std::size_t count,
                                std::size_t dim,
@@ -90,7 +91,9 @@ bool computePcaOrthogonalBasis(const float* data,
         return false;
     }
 
-    const std::size_t sampleSize = std::min<std::size_t>(count, 16384u);
+    const std::size_t nThreads = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
+    const std::size_t targetSample = (dim >= 512u) ? 8192u : 16384u;
+    const std::size_t sampleSize = std::min<std::size_t>(count, targetSample);
     std::vector<std::size_t> sampleIdx;
     sampleIdx.reserve(sampleSize);
     if (sampleSize == count) {
@@ -123,19 +126,61 @@ bool computePcaOrthogonalBasis(const float* data,
         mean[d] *= invN;
     }
 
-    // 2. Symmetric sample covariance matrix A = (1/M) sum (x - mean)(x - mean)^T
+    // 2. Parallel symmetric sample covariance matrix A = (1/M) sum (x - mean)(x - mean)^T
     std::vector<double> A(dim * dim, 0.0);
-    std::vector<double> centered(dim, 0.0);
-    for (std::size_t idx : sampleIdx) {
-        const float* row = data + idx * dim;
-        for (std::size_t d = 0; d < dim; ++d) {
-            centered[d] = static_cast<double>(row[d]) - mean[d];
+    const std::size_t covThreads =
+        (sampleSize >= 512u && dim >= 64u) ? std::min(nThreads, sampleSize / 256u) : 1u;
+    if (covThreads <= 1u) {
+        std::vector<double> centered(dim, 0.0);
+        for (std::size_t idx : sampleIdx) {
+            const float* row = data + idx * dim;
+            for (std::size_t d = 0; d < dim; ++d) {
+                centered[d] = static_cast<double>(row[d]) - mean[d];
+            }
+            for (std::size_t i = 0; i < dim; ++i) {
+                const double ci = centered[i];
+                double* aRow = &A[i * dim];
+                for (std::size_t j = i; j < dim; ++j) {
+                    aRow[j] += ci * centered[j];
+                }
+            }
         }
-        for (std::size_t i = 0; i < dim; ++i) {
-            const double ci = centered[i];
-            double* aRow = &A[i * dim];
-            for (std::size_t j = i; j < dim; ++j) {
-                aRow[j] += ci * centered[j];
+    } else {
+        std::vector<std::vector<double>> partialA(covThreads, std::vector<double>(dim * dim, 0.0));
+        std::vector<std::thread> workers;
+        workers.reserve(covThreads);
+        for (std::size_t t = 0; t < covThreads; ++t) {
+            const std::size_t begin = (sampleSize * t) / covThreads;
+            const std::size_t end = (sampleSize * (t + 1)) / covThreads;
+            workers.emplace_back([&, t, begin, end]() {
+                auto& localA = partialA[t];
+                std::vector<double> centered(dim, 0.0);
+                for (std::size_t s = begin; s < end; ++s) {
+                    const float* row = data + sampleIdx[s] * dim;
+                    for (std::size_t d = 0; d < dim; ++d) {
+                        centered[d] = static_cast<double>(row[d]) - mean[d];
+                    }
+                    for (std::size_t i = 0; i < dim; ++i) {
+                        const double ci = centered[i];
+                        double* aRow = &localA[i * dim];
+                        for (std::size_t j = i; j < dim; ++j) {
+                            aRow[j] += ci * centered[j];
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        for (std::size_t t = 0; t < covThreads; ++t) {
+            const auto& localA = partialA[t];
+            for (std::size_t i = 0; i < dim; ++i) {
+                double* dstRow = &A[i * dim];
+                const double* srcRow = &localA[i * dim];
+                for (std::size_t j = i; j < dim; ++j) {
+                    dstRow[j] += srcRow[j];
+                }
             }
         }
     }
@@ -147,76 +192,177 @@ bool computePcaOrthogonalBasis(const float* data,
         }
     }
 
-    // 3. Cyclic Jacobi diagonalization: A <- G^T A G, V <- V G
-    std::vector<double> V(dim * dim, 0.0);
-    for (std::size_t i = 0; i < dim; ++i) {
-        V[i * dim + i] = 1.0;
-    }
+    // 3. Householder reduction to symmetric tridiagonal form (EISPACK tred2)
+    //    Stores lower triangle of A in-place; accumulates transposed orthogonal Q (QT[col, row] = Q[row, col])
+    //    for 100% contiguous row-major vector updates.
+    std::vector<double> diag(dim, 0.0);
+    std::vector<double> off(dim, 0.0);
 
-    const int maxSweeps = 12;
-    for (int sweep = 0; sweep < maxSweeps; ++sweep) {
-        double offSq = 0.0;
-        double diagSq = 0.0;
-        for (std::size_t i = 0; i < dim; ++i) {
-            diagSq += A[i * dim + i] * A[i * dim + i];
-            for (std::size_t j = i + 1; j < dim; ++j) {
-                const double v = A[i * dim + j];
-                offSq += v * v;
+    for (std::size_t i = dim - 1; i > 0; --i) {
+        const std::size_t l = i - 1;
+        double h = 0.0;
+        double scale = 0.0;
+        double* aRowI = &A[i * dim];
+
+        if (l > 0) {
+            for (std::size_t k = 0; k <= l; ++k) {
+                scale += std::abs(aRowI[k]);
             }
-        }
-        if (offSq <= 1e-22 * std::max(1.0, diagSq)) {
-            break;
-        }
-
-        for (std::size_t p = 0; p + 1 < dim; ++p) {
-            for (std::size_t q = p + 1; q < dim; ++q) {
-                const double apq = A[p * dim + q];
-                const double app = A[p * dim + p];
-                const double aqq = A[q * dim + q];
-                if (std::abs(apq) <= 1e-15 * std::sqrt(std::abs(app * aqq) + 1e-30)) {
-                    continue;
+            if (scale == 0.0) {
+                off[i] = aRowI[l];
+            } else {
+                const double invScale = 1.0 / scale;
+                for (std::size_t k = 0; k <= l; ++k) {
+                    aRowI[k] *= invScale;
+                    h += aRowI[k] * aRowI[k];
                 }
-
-                const double tau = (aqq - app) / (2.0 * apq);
-                const double t = (tau >= 0.0)
-                    ? (1.0 / (tau + std::hypot(1.0, tau)))
-                    : (-1.0 / (-tau + std::hypot(1.0, tau)));
-                const double c = 1.0 / std::hypot(1.0, t);
-                const double s = t * c;
-
-                A[p * dim + p] = app - t * apq;
-                A[q * dim + q] = aqq + t * apq;
-                A[p * dim + q] = 0.0;
-                A[q * dim + p] = 0.0;
-
-                for (std::size_t r = 0; r < dim; ++r) {
-                    if (r == p || r == q) {
-                        continue;
+                double f = aRowI[l];
+                double g = (f >= 0.0) ? -std::sqrt(h) : std::sqrt(h);
+                off[i] = scale * g;
+                h -= f * g;
+                aRowI[l] = f - g;
+                f = 0.0;
+                const double invH = 1.0 / h;
+                for (std::size_t j = 0; j <= l; ++j) {
+                    A[j * dim + i] = aRowI[j] * invH;
+                    const double* aRowJ = &A[j * dim];
+                    double sum = 0.0;
+                    for (std::size_t k = 0; k <= j; ++k) {
+                        sum += aRowJ[k] * aRowI[k];
                     }
-                    const double arp = A[r * dim + p];
-                    const double arq = A[r * dim + q];
-                    const double newArp = c * arp - s * arq;
-                    const double newArq = s * arp + c * arq;
-                    A[r * dim + p] = newArp;
-                    A[p * dim + r] = newArp;
-                    A[r * dim + q] = newArq;
-                    A[q * dim + r] = newArq;
+                    for (std::size_t k = j + 1; k <= l; ++k) {
+                        sum += A[k * dim + j] * aRowI[k];
+                    }
+                    off[j] = sum * invH;
+                    f += off[j] * aRowI[j];
                 }
+                const double hh = f / (h + h);
+                for (std::size_t j = 0; j <= l; ++j) {
+                    const double fj = aRowI[j];
+                    const double gj = off[j] - hh * fj;
+                    off[j] = gj;
+                    double* aRowJ = &A[j * dim];
+                    for (std::size_t k = 0; k <= j; ++k) {
+                        aRowJ[k] -= (fj * off[k] + gj * aRowI[k]);
+                    }
+                }
+            }
+        } else {
+            off[i] = aRowI[l];
+        }
+        diag[i] = h;
+    }
+    diag[0] = 0.0;
+    off[0] = 0.0;
 
-                for (std::size_t r = 0; r < dim; ++r) {
-                    const double vrp = V[r * dim + p];
-                    const double vrq = V[r * dim + q];
-                    V[r * dim + p] = c * vrp - s * vrq;
-                    V[r * dim + q] = s * vrp + c * vrq;
+    // Accumulate Householder reflections into transposed QT (QT[j * dim + k] = Q[k * dim + j])
+    std::vector<double> QT(dim * dim, 0.0);
+    std::vector<double> vBuf(dim, 0.0);
+    for (std::size_t i = 0; i < dim; ++i) {
+        if (diag[i] != 0.0) {
+            const double* uRow = &A[i * dim];
+            for (std::size_t k = 0; k < i; ++k) {
+                vBuf[k] = A[k * dim + i];
+            }
+            for (std::size_t j = 0; j < i; ++j) {
+                double* qRowJ = &QT[j * dim];
+                double g = 0.0;
+                for (std::size_t k = 0; k < i; ++k) {
+                    g += uRow[k] * qRowJ[k];
+                }
+                for (std::size_t k = 0; k < i; ++k) {
+                    qRowJ[k] -= g * vBuf[k];
                 }
             }
         }
+        diag[i] = A[i * dim + i];
+        QT[i * dim + i] = 1.0;
+    }
+    std::vector<double>().swap(A);
+    std::vector<double>().swap(vBuf);
+
+    // 4. Symmetric tridiagonal implicit QL algorithm (EISPACK tql2) on contiguous rows of QT
+    for (std::size_t i = 1; i < dim; ++i) {
+        off[i - 1] = off[i];
+    }
+    off[dim - 1] = 0.0;
+
+    double fShift = 0.0;
+    double tst1 = 0.0;
+    const double eps = std::numeric_limits<double>::epsilon();
+
+    for (std::size_t l = 0; l < dim; ++l) {
+        tst1 = std::max(tst1, std::abs(diag[l]) + std::abs(off[l]));
+        std::size_t m = l;
+        while (m + 1 < dim && std::abs(off[m]) > eps * tst1) {
+            ++m;
+        }
+
+        if (m > l) {
+            int iter = 0;
+            do {
+                if (++iter > 60) {
+                    return false;
+                }
+                double g = diag[l];
+                double p = (diag[l + 1] - g) / (2.0 * off[l]);
+                double r = std::hypot(p, 1.0);
+                if (p < 0.0) {
+                    r = -r;
+                }
+                diag[l] = off[l] / (p + r);
+                diag[l + 1] = off[l] * (p + r);
+                const double dl1 = diag[l + 1];
+                const double h = g - diag[l];
+                for (std::size_t i = l + 2; i < dim; ++i) {
+                    diag[i] -= h;
+                }
+                fShift += h;
+
+                // Implicit QL transformation
+                p = diag[m];
+                double c = 1.0;
+                double c2 = c;
+                double c3 = c;
+                const double el1 = off[l + 1];
+                double s = 0.0;
+                double s2 = 0.0;
+                for (std::size_t i = m; i-- > l;) {
+                    c3 = c2;
+                    c2 = c;
+                    s2 = s;
+                    g = c * off[i];
+                    const double hi = c * p;
+                    r = std::hypot(p, off[i]);
+                    off[i + 1] = s * r;
+                    s = off[i] / r;
+                    c = p / r;
+                    p = c * diag[i] - s * g;
+                    diag[i + 1] = hi + s * (c * g + s * diag[i]);
+
+                    // Rotate two contiguous eigenvector rows in QT
+                    double* rowI = &QT[i * dim];
+                    double* rowIp1 = &QT[(i + 1) * dim];
+                    for (std::size_t k = 0; k < dim; ++k) {
+                        const double vIp1 = rowIp1[k];
+                        const double vI = rowI[k];
+                        rowIp1[k] = s * vI + c * vIp1;
+                        rowI[k] = c * vI - s * vIp1;
+                    }
+                }
+                p = -s * s2 * c3 * el1 * off[l] / dl1;
+                off[l] = s * p;
+                diag[l] = c * p;
+            } while (std::abs(off[l]) > eps * tst1);
+        }
+        diag[l] += fShift;
+        off[l] = 0.0;
     }
 
-    // 4. Sort eigenvectors by descending eigenvalue and pack row-major into Q
+    // 5. Sort eigenvectors by descending eigenvalue and pack row-major into Q
     std::vector<std::pair<double, std::size_t>> eigOrder(dim);
     for (std::size_t i = 0; i < dim; ++i) {
-        eigOrder[i] = {A[i * dim + i], i};
+        eigOrder[i] = {diag[i], i};
     }
     std::sort(eigOrder.begin(), eigOrder.end(), [](const auto& a, const auto& b) {
         return a.first > b.first;
@@ -224,31 +370,68 @@ bool computePcaOrthogonalBasis(const float* data,
 
     outBasisRowMajor.assign(dim * dim, 0.0);
     for (std::size_t row = 0; row < dim; ++row) {
-        const std::size_t col = eigOrder[row].second;
+        const std::size_t srcRow = eigOrder[row].second;
+        const double* src = &QT[srcRow * dim];
+        double* dst = &outBasisRowMajor[row * dim];
         double normSq = 0.0;
         for (std::size_t j = 0; j < dim; ++j) {
-            const double val = V[j * dim + col];
-            outBasisRowMajor[row * dim + j] = val;
-            normSq += val * val;
+            normSq += src[j] * src[j];
         }
         const double invNorm = (normSq > 0.0) ? (1.0 / std::sqrt(normSq)) : 0.0;
         for (std::size_t j = 0; j < dim; ++j) {
-            outBasisRowMajor[row * dim + j] *= invNorm;
+            dst[j] = src[j] * invNorm;
         }
     }
+    std::vector<double>().swap(QT);
 
-    // 5. Verify strict orthogonality ||Q Q^T - I||_inf < 1e-8
+    // 6. Verify strict orthogonality ||Q Q^T - I||_inf < 1e-8 (parallelized for large D)
     double maxErr = 0.0;
-    for (std::size_t i = 0; i < dim; ++i) {
-        const double* qi = &outBasisRowMajor[i * dim];
-        for (std::size_t j = i; j < dim; ++j) {
-            const double* qj = &outBasisRowMajor[j * dim];
-            double dot = 0.0;
-            for (std::size_t d = 0; d < dim; ++d) {
-                dot += qi[d] * qj[d];
+    const std::size_t chkThreads = (dim >= 256u) ? std::min(nThreads, dim / 32u) : 1u;
+    if (chkThreads <= 1u) {
+        for (std::size_t i = 0; i < dim; ++i) {
+            const double* qi = &outBasisRowMajor[i * dim];
+            for (std::size_t j = i; j < dim; ++j) {
+                const double* qj = &outBasisRowMajor[j * dim];
+                double dot = 0.0;
+                for (std::size_t d = 0; d < dim; ++d) {
+                    dot += qi[d] * qj[d];
+                }
+                const double target = (i == j) ? 1.0 : 0.0;
+                maxErr = std::max(maxErr, std::abs(dot - target));
             }
-            const double target = (i == j) ? 1.0 : 0.0;
-            maxErr = std::max(maxErr, std::abs(dot - target));
+        }
+    } else {
+        std::vector<double> threadMax(chkThreads, 0.0);
+        std::atomic<std::size_t> nextRow{0};
+        std::vector<std::thread> workers;
+        workers.reserve(chkThreads);
+        for (std::size_t t = 0; t < chkThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                double localMax = 0.0;
+                while (true) {
+                    const std::size_t i = nextRow.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= dim) {
+                        break;
+                    }
+                    const double* qi = &outBasisRowMajor[i * dim];
+                    for (std::size_t j = i; j < dim; ++j) {
+                        const double* qj = &outBasisRowMajor[j * dim];
+                        double dot = 0.0;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            dot += qi[d] * qj[d];
+                        }
+                        const double target = (i == j) ? 1.0 : 0.0;
+                        localMax = std::max(localMax, std::abs(dot - target));
+                    }
+                }
+                threadMax[t] = localMax;
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        for (double e : threadMax) {
+            maxErr = std::max(maxErr, e);
         }
     }
     if (maxErr < 1e-8) {
@@ -258,36 +441,83 @@ bool computePcaOrthogonalBasis(const float* data,
     return false;
 }
 
-void rotateRowCenteredDoubleToFloat(const float* src,
-                                    const double* pcaMean,
-                                    const double* pcaBasis,
-                                    std::size_t dim,
-                                    std::size_t outRows,
-                                    std::vector<double>& centeredScratch,
-                                    float* dst) noexcept {
-    for (std::size_t d = 0; d < dim; ++d) {
-        centeredScratch[d] = static_cast<double>(src[d]) - pcaMean[d];
+// Cache-blocked batch centered orthogonal rotation (exact double accumulation):
+// Processes up to 16 vectors per Q-row tile so Q is loaded 16x fewer times from L3/DRAM
+// at D=768..1536 while keeping exact double precision.
+void rotateBatchCenteredDoubleToFloat(const float* const* srcPtrs,
+                                      std::size_t batchCount,
+                                      const double* pcaMean,
+                                      const double* pcaBasis,
+                                      std::size_t dim,
+                                      std::size_t outRows,
+                                      std::vector<double>& centeredBatchScratch,
+                                      float* dst,
+                                      std::size_t dstStride) noexcept {
+    constexpr std::size_t kMaxBatch = 16;
+    if (centeredBatchScratch.size() < kMaxBatch * dim) {
+        centeredBatchScratch.resize(kMaxBatch * dim);
     }
-    const double* cen = centeredScratch.data();
-    const std::size_t lim = dim & ~static_cast<std::size_t>(3);
-    for (std::size_t r = 0; r < outRows; ++r) {
-        const double* qRow = pcaBasis + r * dim;
-        double s0 = 0.0;
-        double s1 = 0.0;
-        double s2 = 0.0;
-        double s3 = 0.0;
-        std::size_t c = 0;
-        for (; c < lim; c += 4) {
-            s0 += qRow[c] * cen[c];
-            s1 += qRow[c + 1] * cen[c + 1];
-            s2 += qRow[c + 2] * cen[c + 2];
-            s3 += qRow[c + 3] * cen[c + 3];
+
+    for (std::size_t b0 = 0; b0 < batchCount; b0 += kMaxBatch) {
+        const std::size_t bLen = std::min(kMaxBatch, batchCount - b0);
+        for (std::size_t b = 0; b < bLen; ++b) {
+            const float* src = srcPtrs[b0 + b];
+            double* cen = &centeredBatchScratch[b * dim];
+            for (std::size_t d = 0; d < dim; ++d) {
+                cen[d] = static_cast<double>(src[d]) - pcaMean[d];
+            }
         }
-        double tail = 0.0;
-        for (; c < dim; ++c) {
-            tail += qRow[c] * cen[c];
+
+        const std::size_t lim4 = dim & ~static_cast<std::size_t>(3);
+        for (std::size_t r = 0; r < outRows; ++r) {
+            const double* qRow = pcaBasis + r * dim;
+            std::size_t b = 0;
+            for (; b + 4 <= bLen; b += 4) {
+                const double* c0 = &centeredBatchScratch[(b + 0) * dim];
+                const double* c1 = &centeredBatchScratch[(b + 1) * dim];
+                const double* c2 = &centeredBatchScratch[(b + 2) * dim];
+                const double* c3 = &centeredBatchScratch[(b + 3) * dim];
+                double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+                std::size_t d = 0;
+                for (; d < lim4; d += 4) {
+                    const double q0 = qRow[d];
+                    const double q1 = qRow[d + 1];
+                    const double q2 = qRow[d + 2];
+                    const double q3 = qRow[d + 3];
+                    acc0 += q0 * c0[d] + q1 * c0[d + 1] + q2 * c0[d + 2] + q3 * c0[d + 3];
+                    acc1 += q0 * c1[d] + q1 * c1[d + 1] + q2 * c1[d + 2] + q3 * c1[d + 3];
+                    acc2 += q0 * c2[d] + q1 * c2[d + 1] + q2 * c2[d + 2] + q3 * c2[d + 3];
+                    acc3 += q0 * c3[d] + q1 * c3[d + 1] + q2 * c3[d + 2] + q3 * c3[d + 3];
+                }
+                for (; d < dim; ++d) {
+                    const double qv = qRow[d];
+                    acc0 += qv * c0[d];
+                    acc1 += qv * c1[d];
+                    acc2 += qv * c2[d];
+                    acc3 += qv * c3[d];
+                }
+                dst[(b0 + b + 0) * dstStride + r] = static_cast<float>(acc0);
+                dst[(b0 + b + 1) * dstStride + r] = static_cast<float>(acc1);
+                dst[(b0 + b + 2) * dstStride + r] = static_cast<float>(acc2);
+                dst[(b0 + b + 3) * dstStride + r] = static_cast<float>(acc3);
+            }
+            for (; b < bLen; ++b) {
+                const double* cen = &centeredBatchScratch[b * dim];
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                std::size_t d = 0;
+                for (; d < lim4; d += 4) {
+                    s0 += qRow[d] * cen[d];
+                    s1 += qRow[d + 1] * cen[d + 1];
+                    s2 += qRow[d + 2] * cen[d + 2];
+                    s3 += qRow[d + 3] * cen[d + 3];
+                }
+                double tail = 0.0;
+                for (; d < dim; ++d) {
+                    tail += qRow[d] * cen[d];
+                }
+                dst[(b0 + b) * dstStride + r] = static_cast<float>(((s0 + s1) + (s2 + s3)) + tail);
+            }
         }
-        dst[r] = static_cast<float>(((s0 + s1) + (s2 + s3)) + tail);
     }
 }
 
@@ -2250,16 +2480,23 @@ MGrid MGrid::buildFromFlatFloat(
             const std::size_t begin = (count * t) / nThreads;
             const std::size_t end = (count * (t + 1)) / nThreads;
             workers.emplace_back([&, begin, end]() {
-                std::vector<double> scratch(dim, 0.0);
-                for (std::size_t i = begin; i < end; ++i) {
-                    rotateRowCenteredDoubleToFloat(
-                        data + i * dim,
+                std::vector<double> scratch;
+                std::vector<const float*> ptrs(16);
+                for (std::size_t i = begin; i < end; i += 16u) {
+                    const std::size_t take = std::min<std::size_t>(16u, end - i);
+                    for (std::size_t b = 0; b < take; ++b) {
+                        ptrs[b] = data + (i + b) * dim;
+                    }
+                    rotateBatchCenteredDoubleToFloat(
+                        ptrs.data(),
+                        take,
                         grid.pcaMean_.data(),
                         grid.pcaBasis_.data(),
                         dim,
                         clusterDim,
                         scratch,
-                        &rotatedHeadForKm[i * clusterDim]);
+                        &rotatedHeadForKm[i * clusterDim],
+                        clusterDim);
                 }
             });
         }
@@ -2579,18 +2816,21 @@ MGrid MGrid::buildFromFlatFloat(
         std::vector<float> rotBuf;
         if (grid.pcaEnabled_) {
             rotBuf.resize(cnt * dim);
-            std::vector<double> scratch(dim, 0.0);
+            std::vector<double> scratch;
+            std::vector<const float*> ptrs(cnt);
             for (std::size_t j = 0; j < cnt; ++j) {
-                const std::size_t origId = static_cast<std::size_t>(origIds[j]);
-                rotateRowCenteredDoubleToFloat(
-                    data + origId * dim,
-                    grid.pcaMean_.data(),
-                    grid.pcaBasis_.data(),
-                    dim,
-                    dim,
-                    scratch,
-                    &rotBuf[j * dim]);
+                ptrs[j] = data + static_cast<std::size_t>(origIds[j]) * dim;
             }
+            rotateBatchCenteredDoubleToFloat(
+                ptrs.data(),
+                cnt,
+                grid.pcaMean_.data(),
+                grid.pcaBasis_.data(),
+                dim,
+                dim,
+                scratch,
+                rotBuf.data(),
+                dim);
         }
         auto rowPtr = [&](std::size_t j) noexcept -> const float* {
             return grid.pcaEnabled_

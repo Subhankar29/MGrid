@@ -43,10 +43,35 @@ ANN_BENCHMARK_URLS = {
         "https://ann-benchmarks.com/sift-128-euclidean.hdf5",
         "https://huggingface.co/datasets/hhy3/ann-datasets/resolve/main/sift-128-euclidean.hdf5",
     ],
+    "gist-960-euclidean": [
+        "https://ann-benchmarks.com/gist-960-euclidean.hdf5",
+    ],
+    "deep-image-96-angular": [
+        "https://ann-benchmarks.com/deep-image-96-angular.hdf5",
+    ],
     "glove-100-angular": [
         "https://ann-benchmarks.com/glove-100-angular.hdf5",
         "https://huggingface.co/datasets/hhy3/ann-datasets/resolve/main/glove-100-angular.hdf5",
     ],
+}
+
+# Real-world high-dimensional text embedding datasets hosted as public Parquet shards on Hugging Face.
+# Streamed shard-by-shard so peak disk usage stays near the final .bin size.
+HF_PARQUET_DATASETS = {
+    "arxiv-768-angular": {
+        "repo": "Qdrant/arxiv-titles-instructorxl-embeddings",
+        "subdir": "data",
+        "column": "vector",
+        "dim": 768,
+        "normalize": True,
+    },
+    "dbpedia-1536-angular": {
+        "repo": "Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M",
+        "subdir": "data",
+        "column": "text-embedding-3-large-1536-embedding",
+        "dim": 1536,
+        "normalize": True,
+    },
 }
 
 
@@ -115,18 +140,58 @@ def read_bin_int(path: Path) -> np.ndarray:
     return arr.reshape(n, k)
 
 
+def l2_normalize_inplace(arr: np.ndarray) -> np.ndarray:
+    """In-place chunked float32 L2 normalization (makes exact L2 equivalent to exact cosine/angular)."""
+    chunk = 250000
+    n = arr.shape[0]
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        sub = arr[start:end]
+        norms = np.linalg.norm(sub, axis=1, keepdims=True)
+        np.maximum(norms, 1e-12, out=norms)
+        sub /= norms
+    return arr
+
+
 def compute_exact_gt(base: np.ndarray, queries: np.ndarray, k: int, metric: str) -> np.ndarray:
-    """Compute exact ground-truth top-k IDs for sliced or synthetic datasets."""
+    """Compute exact ground-truth top-k IDs for sliced, Parquet, or synthetic datasets (GPU-accelerated if available)."""
     try:
         import faiss  # type: ignore
 
-        d = base.shape[1]
+        n, d = base.shape
+        nq = queries.shape[0]
+        use_gpu = (
+            metric == "l2"
+            and hasattr(faiss, "get_num_gpus")
+            and faiss.get_num_gpus() > 0
+        )
+        if use_gpu:
+            # Chunked GPU exact search avoids VRAM OOM even for 10M vectors or 1536D
+            res = faiss.StandardGpuResources()
+            chunk_rows = max(50000, min(n, int((3 * 1024**3) // max(1, d * 4))))
+            best_d = np.full((nq, k), np.inf, dtype=np.float32)
+            best_i = np.full((nq, k), -1, dtype=np.int32)
+            for start in range(0, n, chunk_rows):
+                end = min(n, start + chunk_rows)
+                gpu_idx = faiss.index_cpu_to_gpu(res, 0, faiss.IndexFlatL2(d))
+                gpu_idx.add(np.ascontiguousarray(base[start:end], dtype=np.float32))
+                dists, ids = gpu_idx.search(np.ascontiguousarray(queries, dtype=np.float32), k)
+                del gpu_idx
+                ids = ids.astype(np.int32) + np.int32(start)
+                comb_d = np.concatenate([best_d, dists], axis=1)
+                comb_i = np.concatenate([best_i, ids], axis=1)
+                order = np.argsort(comb_d, axis=1, kind="stable")[:, :k]
+                row_idx = np.arange(nq)[:, None]
+                best_d = comb_d[row_idx, order]
+                best_i = comb_i[row_idx, order]
+            return best_i
+
         index = faiss.IndexFlatL1(d) if metric == "l1" else faiss.IndexFlatL2(d)
         index.add(base)
         _, ids = index.search(queries, k)
         return ids.astype(np.int32)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[Dataset] FAISS exact GT fallback ({exc}); using NumPy...")
 
     # Fallback: chunked float64 NumPy exact search (keeps RAM bounded)
     nq = queries.shape[0]
@@ -155,6 +220,120 @@ def compute_exact_gt(base: np.ndarray, queries: np.ndarray, k: int, metric: str)
     return gt
 
 
+def prepare_hf_parquet_dataset(
+    dataset_name: str,
+    spec: dict,
+    data_dir: Path,
+    base_bin: Path,
+    query_bin: Path,
+    gt_bin: Path,
+    max_base: int,
+    max_queries: int,
+    k: int,
+    metric: str,
+):
+    """Stream HuggingFace Parquet embedding shards one-by-one into base/query .bin files + exact GT."""
+    import pyarrow.parquet as pq  # type: ignore
+
+    repo = spec["repo"]
+    subdir = spec["subdir"]
+    col = spec["column"]
+    dim = int(spec["dim"])
+    normalize = bool(spec.get("normalize", True))
+
+    api_url = f"https://huggingface.co/api/datasets/{repo}/tree/main/{subdir}"
+    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        entries = json.loads(resp.read().decode("utf-8"))
+    parquet_paths = sorted(e["path"] for e in entries if e.get("path", "").endswith(".parquet"))
+    if not parquet_paths:
+        raise RuntimeError(f"No .parquet shards found in {api_url}")
+
+    use_nq = max_queries if max_queries > 0 else 500
+    target_base = max_base if max_base > 0 else 1000000
+    need_total = target_base + use_nq
+    print(
+        f"[Dataset] Streaming {dataset_name} ({repo}, D={dim}, {len(parquet_paths)} shards; "
+        f"target base={target_base:,}, queries={use_nq})..."
+    )
+
+    tmp_shard = data_dir / f"_{dataset_name}_shard.parquet"
+    tmp_base = data_dir / f"_{dataset_name}_base.tmp"
+    query_chunks = []
+    written_base = 0
+    collected_q = 0
+
+    with open(tmp_base, "wb") as bf:
+        bf.write(struct.pack("<II", 0, dim))  # placeholder header
+        for shard_idx, rel_path in enumerate(parquet_paths):
+            if written_base >= target_base and collected_q >= use_nq:
+                break
+            url = f"https://huggingface.co/datasets/{repo}/resolve/main/{rel_path}"
+            download_file_with_mirrors([url], tmp_shard)
+            try:
+                table = pq.read_table(tmp_shard, columns=[col])
+                pa_col = table.column(col).combine_chunks()
+                del table
+                try:
+                    flat = pa_col.values.to_numpy(zero_copy_only=False)
+                    mat = np.array(flat, dtype=np.float32, copy=True).reshape(-1, dim)
+                    del flat, pa_col
+                except Exception:
+                    arr_list = pa_col.to_pylist()
+                    del pa_col
+                    mat = np.asarray(arr_list, dtype=np.float32)
+                    del arr_list
+                if mat.ndim != 2 or mat.shape[1] != dim:
+                    raise RuntimeError(f"Unexpected shard shape {mat.shape}, expected (*, {dim})")
+                if normalize and metric == "l2":
+                    l2_normalize_inplace(mat)
+
+                # If this is the very last shard and we still don't have enough rows to fill target_base + use_nq,
+                # reserve the last use_nq rows as disjoint queries so queries never overlap base.
+                rows = mat.shape[0]
+                is_last = (shard_idx == len(parquet_paths) - 1)
+                if is_last and (written_base + rows < need_total) and collected_q == 0:
+                    take_q = min(use_nq, rows)
+                    take_b = rows - take_q
+                    if take_b > 0:
+                        bf.write(np.ascontiguousarray(mat[:take_b], dtype=np.float32).tobytes())
+                        written_base += take_b
+                    if take_q > 0:
+                        query_chunks.append(np.ascontiguousarray(mat[take_b:], dtype=np.float32))
+                        collected_q += take_q
+                else:
+                    rem_b = target_base - written_base
+                    if rem_b > 0:
+                        take_b = min(rem_b, rows)
+                        bf.write(np.ascontiguousarray(mat[:take_b], dtype=np.float32).tobytes())
+                        written_base += take_b
+                        leftover = mat[take_b:]
+                    else:
+                        leftover = mat
+                    if leftover.shape[0] > 0 and collected_q < use_nq:
+                        take_q = min(use_nq - collected_q, leftover.shape[0])
+                        query_chunks.append(np.ascontiguousarray(leftover[:take_q], dtype=np.float32))
+                        collected_q += take_q
+                print(f"[Dataset]   shard {shard_idx+1}/{len(parquet_paths)}: base={written_base:,}, queries={collected_q}")
+            finally:
+                if tmp_shard.exists():
+                    tmp_shard.unlink()
+
+        bf.seek(0)
+        bf.write(struct.pack("<II", written_base, dim))
+
+    tmp_base.replace(base_bin)
+    queries = np.vstack(query_chunks).astype(np.float32) if query_chunks else np.empty((0, dim), dtype=np.float32)
+    write_bin_float(query_bin, queries)
+
+    print(f"[Dataset] Computing exact GT for {dataset_name} (N={written_base:,}, D={dim}, NQ={queries.shape[0]})...")
+    base_mem = np.memmap(base_bin, dtype=np.float32, mode="r", offset=8, shape=(written_base, dim))
+    gt = compute_exact_gt(base_mem, queries, k, metric)
+    del base_mem
+    write_bin_int(gt_bin, gt)
+    return written_base, dim, queries.shape[0]
+
+
 def prepare_dataset(
     dataset_name: str,
     data_dir: Path,
@@ -165,6 +344,7 @@ def prepare_dataset(
     syn_n: int,
     syn_dim: int,
     syn_nq: int,
+    delete_raw: bool = False,
 ):
     data_dir.mkdir(parents=True, exist_ok=True)
     tag = f"{dataset_name}_n{max_base or syn_n}_q{max_queries or syn_nq}_k{k}_{metric}"
@@ -180,6 +360,22 @@ def prepare_dataset(
         print(f"[Dataset] Reusing cached binary dataset: {tag} (N={n}, D={d}, NQ={nq})")
         return base_bin, query_bin, gt_bin, n, d, nq
 
+    if dataset_name in HF_PARQUET_DATASETS:
+        n, d, nq = prepare_hf_parquet_dataset(
+            dataset_name,
+            HF_PARQUET_DATASETS[dataset_name],
+            data_dir,
+            base_bin,
+            query_bin,
+            gt_bin,
+            max_base,
+            max_queries,
+            k,
+            metric,
+        )
+        print(f"[Dataset] Prepared {tag}: N={n:,}, D={d}, NQ={nq}")
+        return base_bin, query_bin, gt_bin, n, d, nq
+
     if dataset_name == "synthetic":
         rng = np.random.default_rng(20250101)
         n = max_base if max_base > 0 else syn_n
@@ -193,40 +389,64 @@ def prepare_dataset(
         queries = centers[query_modes] + rng.normal(0.0, 0.35, size=(nq, d)).astype(np.float32)
         print(f"[Dataset] Computing exact ground truth for synthetic N={n}, D={d}, NQ={nq}...")
         gt = compute_exact_gt(base, queries, k, metric)
-    else:
-        import h5py  # type: ignore
+        write_bin_float(base_bin, base)
+        write_bin_float(query_bin, queries)
+        write_bin_int(gt_bin, gt)
+        print(f"[Dataset] Prepared {tag}: N={n}, D={d}, NQ={nq}")
+        return base_bin, query_bin, gt_bin, n, d, nq
 
-        hdf5_path = data_dir / f"{dataset_name}.hdf5"
-        if not hdf5_path.exists():
-            if dataset_name not in ANN_BENCHMARK_URLS:
-                raise ValueError(f"Unknown dataset '{dataset_name}'. Choose from: synthetic, {list(ANN_BENCHMARK_URLS)}")
-            download_file_with_mirrors(ANN_BENCHMARK_URLS[dataset_name], hdf5_path)
+    import h5py  # type: ignore
 
-        with h5py.File(hdf5_path, "r") as hf:
-            full_n = hf["train"].shape[0]
-            use_n = min(full_n, max_base) if max_base > 0 else full_n
-            full_nq = hf["test"].shape[0]
-            use_nq = min(full_nq, max_queries) if max_queries > 0 else full_nq
+    hdf5_path = data_dir / f"{dataset_name}.hdf5"
+    if not hdf5_path.exists():
+        if dataset_name not in ANN_BENCHMARK_URLS:
+            all_ds = list(ANN_BENCHMARK_URLS) + list(HF_PARQUET_DATASETS)
+            raise ValueError(f"Unknown dataset '{dataset_name}'. Choose from: synthetic, {all_ds}")
+        download_file_with_mirrors(ANN_BENCHMARK_URLS[dataset_name], hdf5_path)
 
-            base = np.array(hf["train"][:use_n], dtype=np.float32)
-            queries = np.array(hf["test"][:use_nq], dtype=np.float32)
+    is_angular = dataset_name.endswith("-angular")
+    with h5py.File(hdf5_path, "r") as hf:
+        full_n, d = hf["train"].shape
+        use_n = min(full_n, max_base) if max_base > 0 else full_n
+        full_nq = hf["test"].shape[0]
+        use_nq = min(full_nq, max_queries) if max_queries > 0 else full_nq
 
-            if use_n == full_n and metric == "l2" and "neighbors" in hf and hf["neighbors"].shape[1] >= k:
-                gt = np.array(hf["neighbors"][:use_nq, :k], dtype=np.int32)
-            else:
-                print(
-                    f"[Dataset] Slicing/metric requires exact GT recomputation "
-                    f"(N={use_n}/{full_n}, NQ={use_nq}, metric={metric})..."
-                )
-                gt = compute_exact_gt(base, queries, k, metric)
+        queries = np.array(hf["test"][:use_nq], dtype=np.float32)
+        if is_angular and metric == "l2":
+            l2_normalize_inplace(queries)
 
-    write_bin_float(base_bin, base)
-    write_bin_float(query_bin, queries)
-    write_bin_int(gt_bin, gt)
-    n, d = base.shape
-    nq = queries.shape[0]
-    print(f"[Dataset] Prepared {tag}: N={n}, D={d}, NQ={nq}")
-    return base_bin, query_bin, gt_bin, n, d, nq
+        # Stream train vectors in chunks to base_bin so Deep-10M (3.84 GB) never doubles RAM
+        chunk_rows = 500000
+        with open(base_bin, "wb") as bf:
+            bf.write(struct.pack("<II", use_n, d))
+            for start in range(0, use_n, chunk_rows):
+                end = min(use_n, start + chunk_rows)
+                blk = np.array(hf["train"][start:end], dtype=np.float32)
+                if is_angular and metric == "l2":
+                    l2_normalize_inplace(blk)
+                bf.write(np.ascontiguousarray(blk, dtype=np.float32).tobytes())
+                del blk
+
+        write_bin_float(query_bin, queries)
+
+        if use_n == full_n and metric == "l2" and "neighbors" in hf and hf["neighbors"].shape[1] >= k:
+            gt = np.array(hf["neighbors"][:use_nq, :k], dtype=np.int32)
+        else:
+            print(
+                f"[Dataset] Slicing/metric requires exact GT recomputation "
+                f"(N={use_n:,}/{full_n:,}, D={d}, NQ={use_nq}, metric={metric})..."
+            )
+            base_mem = np.memmap(base_bin, dtype=np.float32, mode="r", offset=8, shape=(use_n, d))
+            gt = compute_exact_gt(base_mem, queries, k, metric)
+            del base_mem
+        write_bin_int(gt_bin, gt)
+
+    if delete_raw and hdf5_path.exists():
+        print(f"[Dataset] Removing raw HDF5 {hdf5_path} to free disk space.")
+        hdf5_path.unlink()
+
+    print(f"[Dataset] Prepared {tag}: N={use_n:,}, D={d}, NQ={use_nq} (angular_norm={is_angular})")
+    return base_bin, query_bin, gt_bin, use_n, d, use_nq
 
 
 def compute_recall(pred_ids: np.ndarray, gt_ids: np.ndarray, k: int) -> float:
@@ -374,7 +594,8 @@ def run_worker_engine(args) -> int:
         quantizer = faiss.IndexFlatL2(d)
         metric_id = faiss.METRIC_L1 if metric == "l1" else faiss.METRIC_L2
         index = faiss.IndexIVFFlat(quantizer, d, nlist, metric_id)
-        index.train(base)
+        train_n = min(n, max(100000, nlist * 256))
+        index.train(base[:train_n])
         index.add(base)
         result["build_ms"] = (time.perf_counter() - t0) * 1000.0
 
@@ -631,8 +852,12 @@ def main() -> int:
     parser.add_argument("--pseudo-grid", type=int, default=1)
     parser.add_argument("--threads", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--warmup", type=int, default=20)
+    parser.add_argument("--pca-head-dim", type=int, default=0, help="0 = auto (64 if D>=512, 32 if D>=64)")
+    parser.add_argument("--mgrid-variants", type=str, default="all", help="all or comma-separated: base,pca,pca_dual,pca_dual_c1024")
+    parser.add_argument("--engines", type=str, default="all", help="all or comma-separated: faiss_flat,faiss_gpu_flat,faiss_ivf,faiss_hnsw,hnswlib,usearch,qdrant")
     parser.add_argument("--include-mmap", action="store_true", help="Also benchmark disk-backed POSIX mmap M-Grid")
     parser.add_argument("--include-qdrant", action="store_true", help="Also benchmark Qdrant in-memory (best for <=100k)")
+    parser.add_argument("--delete-raw", action="store_true", help="Delete downloaded raw HDF5 after writing .bin")
     args = parser.parse_args()
 
     if args.worker:
@@ -652,6 +877,7 @@ def main() -> int:
         args.syn_n,
         args.syn_dim,
         args.syn_nq,
+        delete_raw=args.delete_raw,
     )
 
     all_results = []
@@ -661,17 +887,31 @@ def main() -> int:
     if not mgrid_bin.exists():
         raise FileNotFoundError(f"MGridBench binary not found at {mgrid_bin}. Build with cmake first.")
 
+    if args.pca_head_dim > 0:
+        auto_head_dim = args.pca_head_dim
+    elif d >= 512:
+        auto_head_dim = 64
+    elif d >= 64:
+        auto_head_dim = 32
+    else:
+        auto_head_dim = min(32, max(8, (d // 4) & ~7))
+
+    requested_variants = None if args.mgrid_variants.strip().lower() == "all" else {
+        v.strip() for v in args.mgrid_variants.split(",") if v.strip()
+    }
+
     # Benchmark M-Grid Baseline alongside exact PCA Split-Head Early-Exit and PCA + Dual Annulus Pruning.
     # Each variant runs in its own isolated OS subprocess for clean Peak RSS measurement.
     mgrid_variants = [
-        ("base", "Baseline", 0, 0, 32, args.clusters),
+        ("base", "Baseline", 0, 0, auto_head_dim, args.clusters),
     ]
     if args.metric == "l2" and d >= 16 and n >= 100:
-        head_dim = min(32, max(8, (d // 4) & ~7)) if d < 64 else 32
-        mgrid_variants.append(("pca", f"PCA-EE(H={head_dim})", 1, 0, head_dim, args.clusters))
-        mgrid_variants.append(("pca_dual", f"PCA-EE+DualAnnulus(H={head_dim},C={args.clusters})", 1, 1, head_dim, args.clusters))
+        mgrid_variants.append(("pca", f"PCA-EE(H={auto_head_dim})", 1, 0, auto_head_dim, args.clusters))
+        mgrid_variants.append(("pca_dual", f"PCA-EE+DualAnnulus(H={auto_head_dim},C={args.clusters})", 1, 1, auto_head_dim, args.clusters))
         if d >= 64 and n >= 100000 and args.clusters < 1024:
-            mgrid_variants.append(("pca_dual_c1024", f"PCA-EE+DualAnnulus(H={head_dim},C=1024)", 1, 1, head_dim, 1024))
+            mgrid_variants.append(("pca_dual_c1024", f"PCA-EE+DualAnnulus(H={auto_head_dim},C=1024)", 1, 1, auto_head_dim, 1024))
+    if requested_variants is not None:
+        mgrid_variants = [v for v in mgrid_variants if v[0] in requested_variants]
 
     piv_count = args.pivots
     for tag, label_suffix, pca_flag, ball_flag, head_dim, cl_count in mgrid_variants:
@@ -719,14 +959,14 @@ def main() -> int:
             if mmap_file.exists():
                 mmap_file.unlink()
 
-    # Optional: CUDA GPU exact M-Grid benchmark (dual 32D/128D annulus + warp-ballot PCA split-head)
+    # Optional: CUDA GPU exact M-Grid benchmark (dual subspace/full annulus + warp-ballot PCA split-head)
     if args.mgrid_gpu_bin and args.metric == "l2" and d >= 16:
         gpu_bin = Path(args.mgrid_gpu_bin)
         if gpu_bin.exists():
             gpu_clusters = [args.clusters]
-            if d >= 64 and n >= 100000 and args.clusters < 1024:
+            if (requested_variants is None or "pca_dual_c1024" in requested_variants) and d >= 64 and n >= 100000 and args.clusters < 1024:
                 gpu_clusters.append(1024)
-            head_dim = min(32, max(8, (d // 4) & ~7)) if d < 64 else 32
+            head_dim = auto_head_dim
             for cl_count in gpu_clusters:
                 gpu_json = out_dir / f"mgrid_gpu_c{cl_count}.json"
                 g_cmd = [
@@ -753,6 +993,9 @@ def main() -> int:
                     all_results.append(res)
 
     # 3. Subprocess-isolated SOTA engines
+    allowed_engines = None if args.engines.strip().lower() == "all" else {
+        e.strip() for e in args.engines.split(",") if e.strip()
+    }
     candidate_workers = []
     if module_available("faiss"):
         candidate_workers.extend(["faiss_flat", "faiss_gpu_flat", "faiss_ivf", "faiss_hnsw"])
@@ -774,6 +1017,9 @@ def main() -> int:
             candidate_workers.append("qdrant")
         else:
             print("[Skip] qdrant-client not installed (install with `pip install qdrant-client`).")
+
+    if allowed_engines is not None:
+        candidate_workers = [w for w in candidate_workers if w in allowed_engines]
 
     for worker in candidate_workers:
         w_json = out_dir / f"{worker}.json"

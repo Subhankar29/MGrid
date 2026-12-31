@@ -1198,6 +1198,65 @@ void testPcaEarlyExitAndBallPruningExactness() {
         MG_CHECK(!g.hasPcaEarlyExit() && g.usesBallPruning());
         verifyCompactEngine("Ball-Only-RAM", std::move(g));
     }
+
+    // 5. High-Dimensional (D=768, H=64) Householder PCA + Dual Annulus Exactness Verification
+    {
+        constexpr std::size_t hiN = 400;
+        constexpr std::size_t hiD = 768;
+        constexpr std::size_t hiQ = 10;
+        std::mt19937_64 hiRng(20260768u);
+        std::normal_distribution<float> hiNoise(0.0f, 0.3f);
+        std::uniform_real_distribution<float> hiCenter(-1.0f, 1.0f);
+        std::vector<float> hiModes(12 * hiD);
+        for (float& v : hiModes) {
+            v = hiCenter(hiRng);
+        }
+        std::vector<float> hiBase(hiN * hiD);
+        std::vector<OracleEntry> hiOracle;
+        hiOracle.reserve(hiN);
+        for (std::size_t i = 0; i < hiN; ++i) {
+            const std::size_t m = i % 12u;
+            std::vector<double> row(hiD);
+            double normSq = 0.0;
+            for (std::size_t d = 0; d < hiD; ++d) {
+                const float val = hiModes[m * hiD + d] + hiNoise(hiRng);
+                hiBase[i * hiD + d] = val;
+                normSq += static_cast<double>(val) * static_cast<double>(val);
+            }
+            const float inv = (normSq > 0.0) ? static_cast<float>(1.0 / std::sqrt(normSq)) : 1.0f;
+            for (std::size_t d = 0; d < hiD; ++d) {
+                hiBase[i * hiD + d] *= inv;
+                row[d] = static_cast<double>(hiBase[i * hiD + d]);
+            }
+            hiOracle.push_back(OracleEntry{static_cast<int>(i), std::move(row)});
+        }
+
+        MGrid hiGrid = MGrid::buildFromFlatFloat(
+            hiBase.data(), hiN, hiD, 6, 12, 16, MetricType::L2, true, "", 20, 42,
+            /*enablePcaEarlyExit=*/true, /*enableBallPruning=*/true, /*pcaHeadDim=*/64);
+        MG_CHECK(hiGrid.hasPcaEarlyExit() && hiGrid.usesBallPruning() && hiGrid.getPcaHeadDim() == 64u);
+        MGridQuery hiEngine(std::move(hiGrid), 4);
+        for (std::size_t q = 0; q < hiQ; ++q) {
+            std::vector<double> qVec(hiD);
+            const std::size_t m = q % 12u;
+            double normSq = 0.0;
+            for (std::size_t d = 0; d < hiD; ++d) {
+                qVec[d] = static_cast<double>(hiModes[m * hiD + d] + hiNoise(hiRng));
+                normSq += qVec[d] * qVec[d];
+            }
+            const double inv = (normSq > 0.0) ? (1.0 / std::sqrt(normSq)) : 1.0;
+            for (double& v : qVec) {
+                v *= inv;
+            }
+            const auto bf10 = bruteForceKNN(hiOracle, qVec, 10, MetricType::L2);
+            const auto got10 = hiEngine.search(QueryParameter::knn(MetricObject(qVec), 10, true, true, 4));
+            MG_CHECK(got10.size() == bf10.size());
+            for (std::size_t r = 0; r < std::min(got10.size(), bf10.size()); ++r) {
+                MG_CHECK_MSG(std::abs(got10[r].distance - bf10[r].distance) <= 1e-3,
+                             "HighD-768 10-NN mismatch at q=" + std::to_string(q));
+            }
+        }
+    }
 }
 
 template <typename Fn>

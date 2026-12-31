@@ -394,7 +394,7 @@ __global__ void queryPrepKernel(
     int numClusters,
     int numSeeds,
     const double* __restrict__ pcaMean,      // dim
-    const double* __restrict__ pcaBasis,     // dim * dim row-major
+    const double* __restrict__ pcaBasisT,    // dim * dim col-major (pcaBasisT[c * dim + r] = Q[r, c])
     const double* __restrict__ pivots,       // numPivots * dim
     const float* __restrict__ clMean,        // numClusters * dim
     const uint32_t* __restrict__ clCount,    // numClusters
@@ -422,10 +422,9 @@ __global__ void queryPrepKernel(
     double* qRotD = outQRotD + static_cast<std::size_t>(qb) * dim;
     float* qRotF = outQRotF + static_cast<std::size_t>(qb) * dim;
     for (int r = tid; r < dim; r += blockDim.x) {
-        const double* qRow = pcaBasis + static_cast<std::size_t>(r) * dim;
         double sum = 0.0;
         for (int c = 0; c < dim; ++c) {
-            sum += qRow[c] * s_centered[c];
+            sum += pcaBasisT[static_cast<std::size_t>(c) * dim + r] * s_centered[c];
         }
         qRotD[r] = sum;
         qRotF[r] = static_cast<float>(sum);
@@ -894,15 +893,24 @@ __global__ void phase2ExactSearchKernel(
             mask &= (mask - 1u);
             const int candF = f0 + bit;
 
-            // 100% coalesced 128B PCA head evaluation (all 32 lanes read contiguous head!)
+            // 100% coalesced 128B PCA head evaluation (early exit every 32 floats for H=32/64+)
             const float* hPtr = flatHead + static_cast<std::size_t>(candF) * headDim;
-            float hSum = 0.0f;
-            for (int d = lane; d < headDim; d += 32) {
-                const float diff = s_qRotF[d] - hPtr[d];
-                hSum += diff * diff;
+            float dSq = 0.0f;
+            bool headRejected = false;
+            for (int base = 0; base < headDim; base += 32) {
+                const int d = base + lane;
+                float part = 0.0f;
+                if (d < headDim) {
+                    const float diff = s_qRotF[d] - hPtr[d];
+                    part = diff * diff;
+                }
+                dSq += warpReduceSumFloat(part);
+                if (dSq > boundSq) {
+                    headRejected = true;
+                    break;
+                }
             }
-            float dSq = warpReduceSumFloat(hSum);
-            if (dSq > boundSq) {
+            if (headRejected) {
                 continue; // Zero tail memory touched!
             }
 
@@ -1246,8 +1254,15 @@ int main(int argc, char** argv) {
         upload(&d_flatHeadR, grid.getFlatHeadCenterDistancesFloat().data(), n * sizeof(float));
         upload(&d_flatFullR, grid.getFlatCenterDistancesFloat().data(), n * sizeof(float));
         upload(&d_flatObjIds, grid.getFlatObjectIds().data(), n * sizeof(int));
+        std::vector<double> h_pcaBasisT(dim * dim, 0.0);
+        const auto& basisRef = grid.getPcaBasisDouble();
+        for (std::size_t r = 0; r < dim; ++r) {
+            for (std::size_t c = 0; c < dim; ++c) {
+                h_pcaBasisT[c * dim + r] = basisRef[r * dim + c];
+            }
+        }
         upload(&d_pcaMean, grid.getPcaMean().data(), dim * sizeof(double));
-        upload(&d_pcaBasis, grid.getPcaBasisDouble().data(), dim * dim * sizeof(double));
+        upload(&d_pcaBasis, h_pcaBasisT.data(), dim * dim * sizeof(double));
         upload(&d_pivots, h_pivots.data(), h_pivots.size() * sizeof(double));
         upload(&d_clOffset, h_clOffset.data(), h_clOffset.size() * sizeof(uint32_t));
         upload(&d_clCount, h_clCount.data(), h_clCount.size() * sizeof(uint32_t));

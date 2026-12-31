@@ -61,6 +61,10 @@ case "${ACTION}" in
         CLUSTERS="200"
         INCLUDE_MMAP="True"
         INCLUDE_QDRANT="False"
+        MGRID_VARIANTS="all"
+        ENGINES="all"
+        PCA_HEAD_DIM="0"
+        MULTI_SUITE=""
         ENABLE_GPU="false"
         SKIP_DATASET=0
         WAIT_FOR_DONE=0
@@ -79,6 +83,10 @@ case "${ACTION}" in
                 --clusters) CLUSTERS="$2"; shift 2 ;;
                 --include-mmap) [[ "$2" == "0" || "$2" == "false" || "$2" == "False" ]] && INCLUDE_MMAP="False" || INCLUDE_MMAP="True"; shift 2 ;;
                 --include-qdrant) [[ "$2" == "1" || "$2" == "true" || "$2" == "True" ]] && INCLUDE_QDRANT="True" || INCLUDE_QDRANT="False"; shift 2 ;;
+                --mgrid-variants) MGRID_VARIANTS="$2"; shift 2 ;;
+                --engines) ENGINES="$2"; shift 2 ;;
+                --pca-head-dim) PCA_HEAD_DIM="$2"; shift 2 ;;
+                --suite) MULTI_SUITE="$2"; shift 2 ;;
                 --gpu) ENABLE_GPU="true"; shift ;;
                 --skip-dataset) SKIP_DATASET=1; shift ;;
                 --wait) WAIT_FOR_DONE=1; shift ;;
@@ -121,10 +129,10 @@ EOF
         mkdir -p "${KN_STAGE}"
         python3 - "${REPO_ROOT}/Benchmarks/kaggle_mgrid_sota_benchmark.ipynb" "${KN_STAGE}/${KERNEL_SLUG}.ipynb" \
             "${DATASET_NAME}" "${MAX_BASE}" "${MAX_QUERIES}" "${K_VAL}" "${METRIC}" "${PIVOTS}" "${RINGS}" "${CLUSTERS}" \
-            "${INCLUDE_MMAP}" "${INCLUDE_QDRANT}" <<'PY'
+            "${INCLUDE_MMAP}" "${INCLUDE_QDRANT}" "${MGRID_VARIANTS}" "${ENGINES}" "${PCA_HEAD_DIM}" "${MULTI_SUITE}" <<'PY'
 import json, re, sys
 
-src_nb, dst_nb, ds, max_base, max_q, k_val, metric, piv, rings, clusters, inc_mmap, inc_qdrant = sys.argv[1:]
+src_nb, dst_nb, ds, max_base, max_q, k_val, metric, piv, rings, clusters, inc_mmap, inc_qdrant, mg_vars, engines, pca_hd, multi_suite = sys.argv[1:]
 with open(src_nb, "r", encoding="utf-8") as f:
     nb = json.load(f)
 
@@ -139,6 +147,10 @@ replacements = {
     "CLUSTERS": clusters,
     "INCLUDE_MMAP": inc_mmap,
     "INCLUDE_QDRANT": inc_qdrant,
+    "MGRID_VARIANTS": f'"{mg_vars}"',
+    "ENGINES": f'"{engines}"',
+    "PCA_HEAD_DIM": pca_hd,
+    "MULTI_SUITE": f'"{multi_suite}"',
 }
 
 for cell in nb.get("cells", []):
